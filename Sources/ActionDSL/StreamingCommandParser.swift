@@ -222,6 +222,15 @@ public final class StreamingCommandParser: @unchecked Sendable {
         return "cmd_\(nextCommandNumber)"
     }
 
+    /// One boundary for history, research summaries and the plain-answer fallback.
+    public static func containsToolMarkup(_ text: String) -> Bool {
+        let compact = text.filter { $0.unicodeScalars.first?.properties.generalCategory != .format }
+        return compact.range(of: #"<\s*/?\s*(?:[|｜]?\s*dsml|target|tool_call[s]?|function_call|invoke|calls|parameter|actions|desktop_actions)\b"#,
+                             options: [.regularExpression, .caseInsensitive]) != nil ||
+            compact.range(of: #"^\s*\{\s*"(?:commands|tool_calls)"\s*:"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     // MARK: - Line Grammar Parser
 
     public func parseCompletedLine(_ rawLine: String, fallbackInkID: String? = nil) -> DesktopAction? {
@@ -233,6 +242,14 @@ public final class StreamingCommandParser: @unchecked Sendable {
             .replacingOccurrences(of: "\u{FEFF}", with: "")
         let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
+        // Only accept a complete, single coordinate action inside a target.
+        // Never feed arbitrary wrapped text into the permissive click parser.
+        if trimmed.lowercased().hasPrefix("<target") {
+            guard let m = trimmed.lowercased().wholeMatch(of: #/<target>\s*(click|move)\s+([0-9]{1,5})\s*,\s*([0-9]{1,5})\s*</target>/#),
+                  let x = Double(m.2), let y = Double(m.3) else { return nil }
+            return m.1 == "click" ? .click(button: .left, count: 1, point: CGPoint(x: x, y: y)) :
+                .move(x: x, y: y, relative: false, speed: nil)
+        }
         if trimmed.hasPrefix("```") {
             insideCodeFence.toggle()
             return nil
@@ -296,6 +313,8 @@ public final class StreamingCommandParser: @unchecked Sendable {
             return parseMove(rest)
         case "click":
             return parseClick(rest, defaultCount: 1)
+        case "click_text", "clicktext":
+            return parseClickText(rest, defaultCount: 1)
         case "double_click", "doubleclick", "dblclick":
             return parseClick(rest, defaultCount: 2)
         case "triple_click", "tripleclick":
@@ -313,10 +332,10 @@ public final class StreamingCommandParser: @unchecked Sendable {
         case "release":
             return rest.isEmpty || rest.lowercased() == "all" ? .release : .releaseKey(rest.lowercased())
         case "practice", "rhythm":
-            guard let plan = PracticePlan(rest) else { return .local(.invalid) }
+            guard let plan = PracticePlan(rest) else { return .local(.invalidTiming) }
             return .rhythm(plan, adapt: verb == "practice")
         case "text", "type":
-            return .text(rest)
+            return .text(Self.unwrapSimpleQuotes(rest))
         case "hotkey":
             if let hk = SymbolicHotKey(rawValue: rest.lowercased()) {
                 return .hotkey(hk)
@@ -404,7 +423,8 @@ public final class StreamingCommandParser: @unchecked Sendable {
     private func parseMove(_ rest: String) -> DesktopAction? {
         let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard let coordToken = tokens.first else { return nil }
-        let coords = coordToken.split(separator: ",").map(String.init)
+        let cleaned = Self.stripPointWrappers(coordToken)
+        let coords = cleaned.split(separator: ",").map(String.init)
         guard coords.count == 2,
               let x = Double(coords[0]),
               let y = Double(coords[1])
@@ -412,6 +432,46 @@ public final class StreamingCommandParser: @unchecked Sendable {
         let isRelative = coords[0].hasPrefix("+") || coords[0].hasPrefix("-") || coords[1].hasPrefix("+") || coords[1].hasPrefix("-")
         let speed = tokens.count > 1 ? Double(tokens[1]) : nil
         return .move(x: x, y: y, relative: isRelative, speed: speed)
+    }
+
+    private func parseClickText(_ rest: String, defaultCount: Int) -> DesktopAction? {
+        var remaining = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remaining.isEmpty else { return nil }
+        var button: MouseButton = .left
+        var count = defaultCount
+        var near: CGPoint?
+
+        // Optional leading modifiers before the text label (e.g. `double`, `right`)
+        while true {
+            let parts = remaining.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard let head = parts.first else { break }
+            let lower = head.lowercased()
+            if let b = MouseButton(rawValue: lower), parts.count > 1 {
+                button = b
+                remaining = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            } else if (lower == "double" || lower == "2"), parts.count > 1 {
+                count = 2
+                remaining = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            } else if (lower == "triple" || lower == "3"), parts.count > 1 {
+                count = 3
+                remaining = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            } else {
+                break
+            }
+        }
+
+        // Optional trailing `near X,Y` (or `@(X,Y)`)
+        if let nearRange = remaining.range(of: " near ", options: [.backwards, .caseInsensitive]) {
+            let coordStr = String(remaining[nearRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if let pt = parsePoint(coordStr) {
+                near = pt
+                remaining = String(remaining[..<nearRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        let query = unquote(remaining).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        return .clickText(query: query, button: button, count: count, near: near)
     }
 
     private func parseClick(_ rest: String, defaultCount: Int) -> DesktopAction {
@@ -1127,8 +1187,28 @@ public final class StreamingCommandParser: @unchecked Sendable {
         return nil
     }
 
+    private static func stripPointWrappers(_ token: String) -> String {
+        var s = token
+        if s.hasPrefix("@") { s.removeFirst() }
+        if s.hasPrefix("("), s.hasSuffix(")"), s.count >= 3 {
+            s.removeFirst()
+            s.removeLast()
+        }
+        return s
+    }
+
+    /// Strips a single outer pair of double quotes when models accidentally write `text "KI 2026"`.
+    /// Preserves strings with internal quotes like `text "a" and "b"` or `text He said "hi"`.
+    private static func unwrapSimpleQuotes(_ raw: String) -> String {
+        guard raw.count >= 2, raw.hasPrefix("\""), raw.hasSuffix("\"") else { return raw }
+        let inner = String(raw.dropFirst().dropLast())
+        guard !inner.contains("\"") else { return raw }
+        return inner
+    }
+
     private func parsePoint(_ token: String) -> CGPoint? {
-        let parts = token.split(separator: ",")
+        let cleaned = Self.stripPointWrappers(token)
+        let parts = cleaned.split(separator: ",")
         guard parts.count == 2,
               let x = Double(parts[0]),
               let y = Double(parts[1])

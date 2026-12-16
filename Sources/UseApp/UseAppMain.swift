@@ -1,6 +1,7 @@
 import ActionDSL
 import AppKit
 import CaptureCore
+import Carbon
 import CerebrasEngine
 import Foundation
 import InputCore
@@ -32,6 +33,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
     private var skillsWindow: NSWindow?
     private let fill = AutofillModel()
     private var hotKey: GlobalHotKey?
+    private var voiceHotKey: GlobalHotKey?
     private var activeAppObserver: NSObjectProtocol?
 
     private let composerModel = ComposerViewModel()
@@ -43,6 +45,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let config = loadConfiguration()
+        voiceController.transcriptionConfig = loadVoiceConfiguration()
         composerModel.speedTier = config.speedTier
         composerModel.showTimingHUD = defaults.object(forKey: "use.showTimingHUD") as? Bool ?? true
 
@@ -167,6 +170,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Toggle Use (Ctrl+Space)", action: #selector(menuToggleComposer), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Toggle Live Voice (Ctrl+Shift+Space)", action: #selector(menuToggleVoice), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Autofill files…", action: #selector(showAutofill), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Learned skills…", action: #selector(showSkills), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Clear On-Screen Drawings", action: #selector(menuClearDrawings), keyEquivalent: ""))
@@ -189,6 +193,23 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
                 self?.toggleComposer()
             }
         }
+        // Control + Shift + Space: instant hands-free Live Voice Mode from any app!
+        voiceHotKey = GlobalHotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey | shiftKey)) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleLiveVoiceFromAnywhere()
+            }
+        }
+    }
+
+    @objc private func menuToggleVoice() {
+        toggleLiveVoiceFromAnywhere()
+    }
+
+    private func toggleLiveVoiceFromAnywhere() {
+        if !voiceController.isListening {
+            showComposer(focus: false)
+        }
+        Task { await voiceController.toggleListening() }
     }
 
     private func toolWindow<V: View>(_ title: String, _ view: V, previous: NSWindow?) -> NSWindow {
@@ -413,7 +434,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
     private func openSettings() {
         let cfg = loadConfiguration()
         let autoLearn = defaults.object(forKey: "use.autoLearn") as? Bool ?? true
-        let payload = SettingsPayload(
+        var payload = SettingsPayload(
             provider: cfg.provider,
             cerebrasApiKey: defaults.string(forKey: "use.cerebrasApiKey") ?? "",
             openRouterApiKey: defaults.string(forKey: "use.openRouterApiKey") ?? "",
@@ -435,6 +456,15 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             accessibilityPermissionGranted: DesktopExecutor.hasAccessibilityPermission(prompt: false)
         )
 
+        let routing = loadConfiguration()
+        payload.automaticRouting = routing.automaticRouting
+        payload.lookahead = routing.lookahead
+        payload.recoveryModel = routing.recoveryModel
+        payload.desktopProtocol = routing.desktopProtocol
+        let voiceCfg = loadVoiceConfiguration()
+        payload.voiceEngineMode = voiceCfg.mode
+        payload.voiceTranscriptionModel = voiceCfg.model
+        payload.voiceLanguage = voiceCfg.language
         let view = SettingsSheetView(
             payload: payload,
             onSave: { [weak self] newPayload in
@@ -449,11 +479,19 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
                 self.defaults.set(newPayload.customEndpointURLString, forKey: "use.customEndpointURL")
                 self.defaults.set(newPayload.openRouterRouting.rawValue, forKey: "use.openRouterRouting")
                 self.defaults.set(newPayload.openRouterCustomProvider, forKey: "use.openRouterCustomProvider")
+                self.defaults.set(newPayload.automaticRouting, forKey: "use.automaticRouting")
+                self.defaults.set(newPayload.lookahead, forKey: "use.lookahead")
+                self.defaults.set(newPayload.recoveryModel, forKey: "use.recoveryModel")
+                self.defaults.set(newPayload.desktopProtocol.rawValue, forKey: "use.desktopProtocol")
                 self.defaults.set(newPayload.speedTier.rawValue, forKey: "use.speedTier")
+                self.defaults.set(newPayload.voiceEngineMode.rawValue, forKey: "use.voiceEngineMode")
+                self.defaults.set(newPayload.voiceTranscriptionModel, forKey: "use.voiceTranscriptionModel")
+                self.defaults.set(newPayload.voiceLanguage.rawValue, forKey: "use.voiceLanguage")
                 self.defaults.set(newPayload.showTimingHUD, forKey: "use.showTimingHUD")
                 self.defaults.set(newPayload.autoLearnEnabled, forKey: "use.autoLearn")
                 self.defaults.set(newPayload.customInstructions, forKey: "use.customInstructions")
                 let updated = self.loadConfiguration()
+                self.voiceController.transcriptionConfig = self.loadVoiceConfiguration()
                 self.coordinator?.updateConfiguration(updated, showTimingHUD: newPayload.showTimingHUD, autoLearnEnabled: newPayload.autoLearnEnabled)
                 self.composerModel.statusText = "Ready · \(updated.provider.displayName) (\(updated.model))"
             },
@@ -549,7 +587,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         let orRouting = defaults.string(forKey: "use.openRouterRouting").flatMap(OpenRouterProviderRouting.init(rawValue:)) ?? .autoLatency
         let orCustomProv = defaults.string(forKey: "use.openRouterCustomProvider") ?? ""
 
-        return EngineConfiguration(
+        var result = EngineConfiguration(
             provider: provider,
             endpointURL: endpointURL,
             apiKey: apiKey,
@@ -559,6 +597,21 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             openRouterRouting: orRouting,
             openRouterCustomProvider: orCustomProv
         )
+        result.automaticRouting = defaults.object(forKey: "use.automaticRouting") as? Bool ?? true
+        result.lookahead = defaults.object(forKey: "use.lookahead") as? Bool ?? true
+        result.recoveryModel = defaults.string(forKey: "use.recoveryModel") ?? result.recoveryModel
+        result.desktopProtocol = defaults.string(forKey: "use.desktopProtocol").flatMap(DesktopProtocol.init(rawValue:)) ?? .automatic
+        return result
+    }
+
+    private func loadVoiceConfiguration() -> VoiceTranscriptionConfig {
+        let env = ProcessInfo.processInfo.environment
+        let savedKey = defaults.string(forKey: "use.openRouterApiKey") ?? ""
+        let key = savedKey.isEmpty ? (env["OPENROUTER_API_KEY"] ?? "") : savedKey
+        let mode = defaults.string(forKey: "use.voiceEngineMode").flatMap(VoiceEngineMode.init(rawValue:)) ?? .hybridOpenRouter
+        let model = defaults.string(forKey: "use.voiceTranscriptionModel") ?? VoiceTranscriptionConfig.defaultModel
+        let language = defaults.string(forKey: "use.voiceLanguage").flatMap(VoiceLanguage.init(rawValue:)) ?? .auto
+        return VoiceTranscriptionConfig(mode: mode, model: model, language: language, openRouterApiKey: key)
     }
 }
 

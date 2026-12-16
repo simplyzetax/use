@@ -34,23 +34,70 @@ public struct ResearchScope {
     private var queries = Set<String>()
     public init() {}
 
+    public private(set) var restricted = false
+    public mutating func lookupFailed() { restricted = true }
+    public mutating func userSteered() { restricted = false }
+    public func permits(_ action: DesktopAction) -> Bool {
+        guard restricted else { return true }
+        switch action {
+        case .research, .status, .done, .stop, .release, .releaseKey: return true
+        default: return false
+        }
+    }
+
     public mutating func authorize(_ query: String, requests: [String]) -> Bool {
+        approvedQuery(query, requests: requests) != nil
+    }
+
+    public mutating func approvedQuery(_ query: String, requests: [String]) -> String? {
+        restricted = true
         guard queries.count < 3, (2...400).contains(query.count),
-              !query.contains(where: \.isNewline), !query.contains("@"),
-              !query.contains("://") || query.split(whereSeparator: \.isWhitespace)
-                .filter({ $0.contains("://") }).allSatisfy({ token in
+              !query.contains(where: \.isNewline), !query.contains("@") else { return nil }
+        let blocked = #"\b(nicht|kein\w*|ohne|offline|lokal\w*|no|never|not|without|don't|don’t|private?|confidential|vertraulich\w*|passwort|password|token|api[ -]?key)\b"#
+        let intent = #"\b(recherchier\w*|recherche|websuche|internetsuche|googl(e|en)|online|im (web|internet|netz)|web search|research|search the (web|internet)|on the web|look up)\b"#
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        guard !requests.contains(where: { $0.range(of: blocked, options: options) != nil }) else { return nil }
+        for request in requests.reversed() {
+            if query.contains("://") {
+                let links = query.split(whereSeparator: \.isWhitespace).filter { $0.contains("://") }
+                guard request.contains(query), links.allSatisfy({ token in
                     guard let url = URL(string: String(token)), ResearchURL.accepts(url),
                           url.query == nil, url.fragment == nil else { return false }
-                    return requests.contains { $0.split(whereSeparator: \.isWhitespace).contains(token) }
-                }) else { return false }
+                    return request.split(whereSeparator: \.isWhitespace).contains(token)
+                }) else { continue }
+                return accept(query)
+            }
+            let explicit = request.range(of: intent, options: options) != nil
+            let comparison = request.range(of: #"\b(günstig\w*|preis\w*|billig\w*|kaufberatung|angebote?|cheap\w*|prices?|deals?|affordable)\b"#, options: options) != nil &&
+                request.range(of: #"\b(schau\w*|such\w*|vergleich\w*|find\w*|welche\w*|beste\w*|aktuell\w*|best|compare|which|search)\b"#, options: options) != nil &&
+                request.range(of: #"\b(slack|mail|e-mail|finder|datei\w*|nachricht\w*|dokument\w*|clipboard|internal|intern\w*|inbox|meine\w*|our|my)\b"#, options: options) == nil
+            guard explicit || comparison else { continue }
+            if request.contains(query) { return accept(query) }
+            guard comparison else { continue }
+            // A rewritten product query may add a region, date or private
+            // context. Only transmit the longest shared span of USER words.
+            func words(_ text: String) -> [String] {
+                text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            }
+            let source = words(request)
+            let proposed = words(query.lowercased())
+            var best = [String]()
+            for i in source.indices {
+                for j in proposed.indices where proposed[j] == source[i].lowercased() {
+                    var n = 0
+                    while i+n < source.count, j+n < proposed.count,
+                          source[i+n].lowercased() == proposed[j+n] { n += 1 }
+                    if n > best.count { best = Array(source[i..<(i+n)]) }
+                }
+            }
+            if best.count >= 2, best.contains(where: { $0.count >= 4 }) { return accept(best.joined(separator: " ")) }
+        }
+        return nil
+    }
 
-        let blocked = #"\b(nicht|kein\w*|ohne|offline|lokal\w*|no|never|not|without|don't|don’t|private?|confidential|vertraulich\w*|passwort|password|token|api[ -]?key)\b"#
-        let intent = #"\b(recherchier\w*|recherche|websuche|internetsuche|googl(e|en|e mal)|online|im (web|internet|netz)|web search|research|search the (web|internet)|on the web|look up)\b"#
-        guard !requests.contains(where: { $0.range(of: blocked, options: [.regularExpression, .caseInsensitive]) != nil }),
-              requests.contains(where: {
-                  $0.contains(query) && ($0.range(of: intent, options: [.regularExpression, .caseInsensitive]) != nil
-                      || query.contains("https://"))
-              }) else { return false }
-        return queries.insert(query.lowercased()).inserted
+    private mutating func accept(_ query: String) -> String? {
+        guard queries.insert(query.lowercased()).inserted else { return nil }
+        restricted = false
+        return query
     }
 }

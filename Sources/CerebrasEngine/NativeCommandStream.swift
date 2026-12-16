@@ -10,6 +10,13 @@ public struct NativeCommandStream: Sendable {
     public private(set) var emitted: [String] = []
     public init() {}
 
+    static func command(_ raw: String) -> String? {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        guard line.contains(where: \.isNewline) else { return line }
+        guard line.lowercased().hasPrefix("done ") else { return nil }
+        return line.split(omittingEmptySubsequences:false, whereSeparator:\.isNewline).joined(separator:"\\n")
+    }
+
     public mutating func feed(_ fragment: String) -> [String] {
         let start = emitted.count
         for b in fragment.utf8 {
@@ -34,8 +41,8 @@ public struct NativeCommandStream: Sendable {
                 if b == 92 { state = .escape }
                 if b == 34 {
                     guard let text = try? JSONDecoder().decode(String.self, from: Data(bytes)),
-                          !text.contains(where: \.isNewline) else { state = .invalid; continue }
-                    pending = text.trimmingCharacters(in: .whitespaces)
+                          let command = Self.command(text) else { state = .invalid; continue }
+                    pending = command
                     state = .delimiter
                 }
             case .delimiter:

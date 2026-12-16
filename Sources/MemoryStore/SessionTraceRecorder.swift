@@ -37,6 +37,12 @@ public struct RecordedTurnTelemetry: Sendable, Codable, Equatable {
     public let outputTokens: Int
     public let totalMs: Double
     public let reasoningEffort: String
+    public var model: String?
+    public var route: String?
+    public var requestBytes: Int?
+    public var billedUSD: Double?
+    public var imageMode: String?
+    public var upstream: String?
 
     public init(
         captureMs: Double,
@@ -51,8 +57,15 @@ public struct RecordedTurnTelemetry: Sendable, Codable, Equatable {
         cacheHitPercent: Double,
         outputTokens: Int,
         totalMs: Double,
-        reasoningEffort: String
+        reasoningEffort: String, model: String? = nil, route: String? = nil,
+        requestBytes: Int? = nil, billedUSD: Double? = nil, imageMode: String? = nil, upstream: String? = nil
     ) {
+        self.model = model
+        self.route = route
+        self.requestBytes = requestBytes
+        self.billedUSD = billedUSD
+        self.imageMode = imageMode
+        self.upstream = upstream
         self.captureMs = captureMs
         self.encodeMs = encodeMs
         self.jpegKilobytes = jpegKilobytes
@@ -135,6 +148,8 @@ public struct RecordedSessionTrace: Sendable, Codable, Equatable {
     public let startedAtISO: String
     public var endedAtISO: String?
     public let goal: String
+    public var conversationID: String?
+    public var previousSessionID: String?
     public var steeringMessages: [String]
     public let provider: String
     public let model: String
@@ -292,6 +307,13 @@ public final class SessionTraceRecorder: @unchecked Sendable {
         lock.withLock {
             activeTrace?.memoryPreamble = memoryPreamble
             activeTrace?.systemPrompt = systemPrompt
+        }
+    }
+
+    public func connectConversation(id: String, previousSessionID: String?) {
+        lock.withLock {
+            activeTrace?.conversationID = id
+            activeTrace?.previousSessionID = previousSessionID
         }
     }
 
@@ -522,6 +544,9 @@ public final class SessionTraceRecorder: @unchecked Sendable {
             lines.append("")
 
             if let t = turn.telemetry {
+                if let model = t.model {
+                    meta.append("Model \(model) · \(t.upstream ?? trace.provider) · \(t.route ?? "") · \(t.imageMode ?? "full") · \(t.requestBytes ?? 0) bytes")
+                }
                 lines.append(String(
                     format: "**AVASTiming:** Cap+JPG `%.0fms` (`%.0fKB`) · TTFT `%.0fms` · Decode `%.0f tok/s` (`%d` out) · Cache `%.0f%%` (`%d/%d`) · Exec `%.0fms` · Total `%.0fms` · `effort:%@`",
                     t.captureMs + t.encodeMs, t.jpegKilobytes, t.ttftMs, t.tokensPerSecond, t.outputTokens,

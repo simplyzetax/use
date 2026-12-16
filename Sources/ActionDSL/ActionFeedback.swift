@@ -9,16 +9,24 @@ public struct ActionFeedback {
     }
     private var before: Screen?
     private var pending: [String] = []
+    private var pendingTexts: [String] = []
+    private var lastActions: [String] = []
+    private var recentTypedTexts: [[String]] = []
     private var transitions: [(from: Screen, to: Screen, actions: [String])] = []
     private var revision: UInt64?
     public init() {}
 
     public mutating func record(_ action: DesktopAction) {
         switch action {
-        case .text: pending.append("typed text")
+        case let .text(str):
+            pending.append("typed text")
+            let normalized = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized.count >= 2 { pendingTexts.append(normalized) }
         case let .click(button, count, point):
             let target = point.map { "\($0.x),\($0.y)" } ?? "cursor"
             pending.append("click \(button.rawValue) ×\(count) at \(target)")
+        case let .clickText(query, button, count, _):
+            pending.append("click_text \(button.rawValue) ×\(count) \"\(String(query.prefix(40)))\"")
         case .openURL, .openURLInApp: pending.append("opened URL")
         case .press, .local(.focus), .local(.press), .openApp, .hotkey, .scroll, .drag, .rhythm:
             pending.append(String(action.shortDescription.prefix(100)))
@@ -31,12 +39,36 @@ public struct ActionFeedback {
         let names = controls.split(separator: "\n").compactMap { line -> String? in
             guard let start = line.firstIndex(of: "\""), let end = line.lastIndex(of: "\""), start < end else { return nil }
             let name = String(line[line.index(after: start)..<end])
-            return name.isEmpty ? nil : name
+            guard !name.isEmpty else { return nil }
+            let prefix = line[..<start]
+            if prefix.contains(" [on]") { return "[on] " + name }
+            if prefix.contains(" [off]") { return "[off] " + name }
+            return name
         }
         let current = Screen(window: window, controls: Set(names))
-        defer { self.revision = revision; before = current; pending = [] }
-        guard self.revision == revision else { transitions.removeAll(); return "" }
+        let previousActions = lastActions
+        let typedNow = pendingTexts
+        let recentTextSet = Set(recentTypedTexts.flatMap { $0 })
+        defer {
+            self.revision = revision
+            before = current
+            if !pending.isEmpty { lastActions = pending }
+            if !typedNow.isEmpty {
+                recentTypedTexts.append(typedNow)
+                if recentTypedTexts.count > 3 { recentTypedTexts.removeFirst() }
+            }
+            pending = []
+            pendingTexts = []
+        }
+        guard self.revision == revision else {
+            transitions.removeAll()
+            lastActions = []
+            recentTypedTexts = []
+            return ""
+        }
         guard let before, !pending.isEmpty else { return "" }
+        let repeatedExactBurst = !previousActions.isEmpty && pending == previousActions
+        let repeatedTypedText = !typedNow.isEmpty && typedNow.contains(where: { recentTextSet.contains($0) })
         let repeats = transitions.filter { $0.from == before && $0.to == current && $0.actions == pending }.count
         let reversed = current != before && transitions.last.map { $0.from == current && $0.to == before } == true
         transitions.append((before, current, pending))
@@ -51,7 +83,11 @@ public struct ActionFeedback {
             if !added.isEmpty { lines.append("Appeared: " + added.joined(separator: ", ")) }
             if !gone.isEmpty { lines.append("Disappeared: " + gone.joined(separator: ", ")) }
         }
-        if repeats > 0 || reversed {
+        if repeatedTypedText {
+            lines.append("Possible loop. You already typed that exact text in a recent turn — do NOT type the same text again; verify the slide/field and move to the next step.")
+        } else if repeatedExactBurst {
+            lines.append("Possible loop. You just repeated the exact same input as the previous turn — do NOT repeat it again; verify the screen and move to the next step or try a different approach.")
+        } else if repeats > 0 || reversed {
             lines.append("Possible loop. Verify progress against the user goal. If stalled, inspect or change strategy instead of replaying the same input.")
         }
         return lines.joined(separator: "\n")

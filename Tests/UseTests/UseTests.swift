@@ -515,9 +515,9 @@ final class UseTests: XCTestCase {
         let fn = try XCTUnwrap(tools.first?["function"] as? [String: Any])
         XCTAssertEqual(fn["name"] as? String, "desktop_actions")
 
-        // Non-Inkling models stay on plain-text DSL without attaching tools
+        // Muse supports tools but requires reasoning.
         let orCfg = EngineConfiguration(provider: .openRouter, apiKey: "test-key", model: "meta/muse-ember-1.1")
-        XCTAssertFalse(orCfg.usesNativeDesktopTool)
+        XCTAssertTrue(orCfg.usesNativeDesktopTool)
         let orEngine = CerebrasEngine(configuration: orCfg)
         let orReq = try orEngine.buildRequest(
             messages: [["role": "user", "content": "hi"]],
@@ -526,6 +526,7 @@ final class UseTests: XCTestCase {
             includeDesktopTool: true
         )
         let orJson = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(orReq.httpBody)) as? [String: Any])
-        XCTAssertNil(orJson["tools"])
+        XCTAssertNotNil(orJson["tools"])
+        XCTAssertEqual((orJson["reasoning"] as? [String:String])?["effort"], "minimal")
     }
 }

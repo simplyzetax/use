@@ -6,6 +6,8 @@ public struct Rhythm: Sendable, Equatable {
         public let keys: [String]
         public let ms: Int
     }
+    public static let maxDurationMs = 45_000
+    public var durationMs: Int { phases.reduce(0) { $0 + $1.ms } * cycles }
     public let cycles: Int
     public let phases: [Phase]
 
@@ -15,7 +17,7 @@ public struct Rhythm: Sendable, Equatable {
         var phases = [Phase]()
         for token in tokens.dropFirst() {
             let pair = token.split(separator: ":", omittingEmptySubsequences: false)
-            guard pair.count == 2, let ms = Int(pair[1]), (25...1500).contains(ms) else { return nil }
+            guard pair.count == 2, let ms = Int(pair[1]), (25...Self.maxDurationMs).contains(ms) else { return nil }
             let keys = pair[0] == "-" ? [] : pair[0].split(separator: "+", omittingEmptySubsequences: false).map(String.init)
             guard keys.count <= 4, Set(keys).count == keys.count, keys.allSatisfy({
                 ($0.utf8.count == 1 && $0.first?.isLetter == true) ||
@@ -24,7 +26,7 @@ public struct Rhythm: Sendable, Equatable {
             phases.append(Phase(keys: keys, ms: ms))
         }
         guard phases.contains(where: { !$0.keys.isEmpty }),
-              phases.reduce(0, { $0 + $1.ms }) * cycles <= 45_000 else { return nil }
+              phases.reduce(0, { $0 + $1.ms }) * cycles <= Self.maxDurationMs else { return nil }
         self.cycles = cycles
         self.phases = phases
     }
@@ -56,7 +58,12 @@ public struct Rhythm: Sendable, Equatable {
                 let now = ContinuousClock.now
                 if deadline.duration(to: now) > .milliseconds(min(30, phase.ms / 2)) { deadline = now }
                 deadline += .milliseconds(phase.ms)
-                try await Task.sleep(until: deadline, tolerance: .milliseconds(1), clock: .continuous)
+                // Observe loss of focus and stop cues even within a long phase.
+                while ContinuousClock.now < deadline {
+                    let wake = min(deadline, ContinuousClock.now.advanced(by: .milliseconds(25)))
+                    try await Task.sleep(until: wake, tolerance: .milliseconds(1), clock: .continuous)
+                    if try shouldStop() { return }
+                }
             }
         }
     }

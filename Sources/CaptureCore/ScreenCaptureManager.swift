@@ -242,6 +242,117 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         } catch { return [] }
     }
 
+    public struct TextMatch: Sendable, Equatable {
+        public let desktopPoint: CGPoint
+        public let matchedText: String
+    }
+
+    /// Runs on-device Vision OCR directly on the latest full-Retina frame to find the exact
+    /// desktop center of any visible text label (links, buttons, dropdown placeholders, sidebar tabs).
+    public func locateText(_ query: String, near desktopHint: CGPoint? = nil) -> TextMatch? {
+        let (buffer, display) = lock.withLock { (latestPixelBuffer, activeDisplayID) }
+        guard let buffer, let display else { return nil }
+        let bounds = CGDisplayBounds(display)
+        return Self.locateText(query, handler: VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]), bounds: bounds, near: desktopHint)
+    }
+
+    /// Image-backed overload for deterministic unit testing and fallback OCR targeting.
+    public static func locateText(_ query: String, in image: CGImage, bounds: CGRect, near desktopHint: CGPoint? = nil) -> TextMatch? {
+        locateText(query, handler: VNImageRequestHandler(cgImage: image, options: [:]), bounds: bounds, near: desktopHint)
+    }
+
+    private static func locateText(_ query: String, handler: VNImageRequestHandler, bounds: CGRect, near desktopHint: CGPoint?) -> TextMatch? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, bounds.width > 0, bounds.height > 0 else { return nil }
+        let lowerNeedle = needle.lowercased()
+        let needleWords = lowerNeedle.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 2 }
+
+        let request = VNRecognizeTextRequest()
+        request.usesLanguageCorrection = false
+        request.recognitionLevel = .accurate
+        request.automaticallyDetectsLanguage = true
+        guard (try? handler.perform([request])) != nil, let observations = request.results else { return nil }
+
+        struct Scored {
+            let tier: Int
+            let distance: CGFloat
+            let lengthPenalty: Int
+            let match: TextMatch
+        }
+        var best: Scored?
+
+        for obs in observations {
+            guard let candidate = obs.topCandidates(1).first else { continue }
+            let text = candidate.string
+            let lower = text.lowercased()
+            let tier: Int
+            var boxRect: CGRect = obs.boundingBox
+
+            if lower == lowerNeedle {
+                tier = 4
+            } else if let range = text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) {
+                tier = (range.lowerBound == text.startIndex || !text[text.index(before: range.lowerBound)].isLetter) ? 3 : 2
+                if let tight = try? candidate.boundingBox(for: range)?.boundingBox {
+                    boxRect = tight
+                }
+            } else if needleWords.count >= 2 {
+                let matchedWords = needleWords.filter { lower.contains($0) }
+                guard matchedWords.count * 10 >= needleWords.count * 7 else { continue }
+                tier = 1
+            } else {
+                continue
+            }
+
+            // Vision normalized coordinates have bottom-left origin; desktop CG coordinates have top-left origin.
+            let desktopPt = CGPoint(
+                x: bounds.minX + boxRect.midX * bounds.width,
+                y: bounds.minY + (1.0 - boxRect.midY) * bounds.height
+            )
+            let dist: CGFloat = desktopHint.map { hypot(desktopPt.x - $0.x, desktopPt.y - $0.y) } ?? 0
+            let score = Scored(
+                tier: tier,
+                distance: dist,
+                lengthPenalty: abs(text.count - needle.count),
+                match: TextMatch(desktopPoint: desktopPt, matchedText: text)
+            )
+            if let current = best {
+                let better: Bool
+                if desktopHint != nil {
+                    // When a hint is given, strongly prefer high-tier matches closest to the hint
+                    if score.tier >= 2 && current.tier < 2 { better = true }
+                    else if score.tier < 2 && current.tier >= 2 { better = false }
+                    else if abs(score.distance - current.distance) > 25 { better = score.distance < current.distance }
+                    else if score.tier != current.tier { better = score.tier > current.tier }
+                    else { better = score.lengthPenalty < current.lengthPenalty }
+                } else {
+                    if score.tier != current.tier { better = score.tier > current.tier }
+                    else { better = score.lengthPenalty < current.lengthPenalty }
+                }
+                if better { best = score }
+            } else {
+                best = score
+            }
+        }
+        return best?.match
+    }
+
+    /// Downsample only the controlled window. No JPEG, disk write or network request.
+    public func motionGrid(in window: CGRect) -> [UInt8]? {
+        let (buffer, display) = lock.withLock { (latestPixelBuffer, activeDisplayID) }
+        guard let buffer, let display else { return nil }
+        let bounds = CGDisplayBounds(display), rect = bounds.intersection(window)
+        guard !rect.isEmpty, !rect.isNull else { return nil }
+        let image = CIImage(cvPixelBuffer: buffer)
+        let sx = image.extent.width / bounds.width, sy = image.extent.height / bounds.height
+        let box = CGRect(x:(rect.minX-bounds.minX)*sx, y:(bounds.maxY-rect.maxY)*sy,
+                         width:rect.width*sx, height:rect.height*sy)
+        let w = MotionFeedback.width, h = MotionFeedback.height
+        let thumb = image.cropped(to:box).transformed(by:.init(translationX:-box.minX,y:-box.minY))
+            .transformed(by:.init(scaleX:Double(w)/box.width,y:Double(h)/box.height))
+        guard let cg = ciContext.createCGImage(thumb,from:CGRect(x:0,y:0,width:w,height:h)) else { return nil }
+        return computeLumaGrid(from:cg,width:w,height:h)
+    }
+
     public func baseline() -> Baseline {
         Baseline(time: lock.withLock { latestSampleTime }, grid: currentBufferLumaGrid())
     }
@@ -564,20 +675,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return computeLumaGrid(from: cg)
     }
 
-    private func computeLumaGrid(from image: CGImage) -> [UInt8] {
-        var pixels = [UInt8](repeating: 0, count: 16 * 16)
+    private func computeLumaGrid(from image: CGImage, width: Int = 16, height: Int = 16) -> [UInt8] {
+        var pixels = [UInt8](repeating: 0, count: width * height)
         let gray = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(
             data: &pixels,
-            width: 16,
-            height: 16,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
-            bytesPerRow: 16,
+            bytesPerRow: width,
             space: gray,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return pixels }
         ctx.interpolationQuality = .low
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixels
     }
 

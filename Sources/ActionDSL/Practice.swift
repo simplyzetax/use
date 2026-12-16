@@ -9,8 +9,8 @@ public struct PracticePlan: Equatable, Sendable {
 
     public static func permitted(by request: String) -> Bool {
         let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
-        let allow = #"\b(play|beat|practice|practise|train|rhythm|timed (keys|input)|spiel(e|en)?|schaff(e)?|üb(e|en)?|trainier(e|en)?|tastenfolge|rhythmus)\b"#
-        let deny = #"\b(don't|don’t|never|not|explain|nicht|kein\w*|erklär\w*|ohne)\b"#
+        let allow = #"\b(play(ing)?|beat(ing)?|practic(e|ing)|practis(e|ing)|train(ing)?|rhythm|timed (keys|input)|spiel(e|en)?|schaff(e)?|üb(e|en)?|trainier(e|en)?|tastenfolge|rhythmus)\b"#
+        let deny = #"\b(don't|don’t|never|not|without|stop|explain|beschreib\w*|stopp\w*|nicht|kein\w*|erklär\w*|ohne)\b"#
         return request.range(of: allow, options: options) != nil && request.range(of: deny, options: options) == nil
     }
 
@@ -102,7 +102,7 @@ public struct PracticeHistory: Sendable {
         for percent in [85, 115, 70, 130, 95, 105, 80, 120] {
             let phases = seed.rhythm.phases.map { phase in
                 let keys = phase.keys.isEmpty ? "-" : phase.keys.joined(separator: "+")
-                return keys + ":" + String(max(25, min(1500, phase.ms * percent / 100)))
+                return keys + ":" + String(max(25, min(Rhythm.maxDurationMs, phase.ms * percent / 100)))
             }
             let spec = plan.specification.replacingOccurrences(of: plan.rhythm.specification,
                 with: ([String(plan.rhythm.cycles)] + phases).joined(separator: " "))

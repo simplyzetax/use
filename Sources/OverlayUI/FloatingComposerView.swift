@@ -5,12 +5,61 @@ import MemoryStore
 import SwiftUI
 import VoiceCore
 
+public struct LiveActivity: Equatable, Sendable {
+    public enum Phase: String, Sendable {
+        case observing
+        case thinking
+        case aiming
+        case acting
+        case waiting
+        case steering
+    }
+
+    public let phase: Phase
+    public let icon: String
+    public let text: String
+    public let step: Int?
+
+    public init(phase: Phase, icon: String, text: String, step: Int? = nil) {
+        self.phase = phase
+        self.icon = icon
+        self.text = text
+        self.step = step
+    }
+}
+
+public struct ChatMessage: Identifiable, Equatable, Sendable {
+    public enum Role: String, Sendable {
+        case user
+        case assistant
+    }
+
+    public let id: UUID
+    public let role: Role
+    public let text: String
+    public let actionsSummary: String?
+    public let timestamp: Date
+
+    public init(id: UUID = UUID(), role: Role, text: String, actionsSummary: String? = nil, timestamp: Date = Date()) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.actionsSummary = actionsSummary
+        self.timestamp = timestamp
+    }
+}
+
 @MainActor
 public final class ComposerViewModel: ObservableObject {
     @Published public var inputText: String = ""
     @Published public var orbState: OrbState = .idle
     @Published public var statusText: String = "Ready · Ctrl+Space"
+    @Published public var liveActivity: LiveActivity?
     @Published public var isRunning: Bool = false
+    @Published public var conversationSubject: String?
+    @Published public var chatMessages: [ChatMessage] = []
+    @Published public var showChatHistory: Bool = false
+    public var onNewConversation: (() -> Void)?
     @Published public var showTimingHUD: Bool = true
     @Published public var speedTier: SpeedTier = .fastest
     @Published public var latestTelemetry: TurnTelemetry?
@@ -48,6 +97,22 @@ public final class ComposerViewModel: ObservableObject {
             recentActions.removeFirst(recentActions.count - 6)
         }
     }
+
+    public func appendChatMessage(role: ChatMessage.Role, text: String, actionsSummary: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        chatMessages.append(ChatMessage(role: role, text: trimmed, actionsSummary: actionsSummary))
+        if chatMessages.count > 40 {
+            chatMessages.removeFirst(chatMessages.count - 40)
+        }
+    }
+
+    public func setActivity(_ phase: LiveActivity.Phase, icon: String, text: String, step: Int? = nil) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        liveActivity = LiveActivity(phase: phase, icon: icon, text: clean, step: step)
+        statusText = clean
+    }
 }
 
 /// Skydive-inspired floating Liquid Glass composer pill anchored 12pt below the menu bar.
@@ -75,7 +140,7 @@ public struct FloatingComposerView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     TextField(
-                        viewModel.isRunning ? "Steer live (type or speak)…" : "Ask Use to control your Mac…",
+                        viewModel.isRunning ? "Steer live (type or speak)…" : (viewModel.chatMessages.isEmpty ? "Ask Use to control your Mac…" : "Follow up in this chat…"),
                         text: $viewModel.inputText
                     )
                     .textFieldStyle(.plain)
@@ -86,13 +151,77 @@ public struct FloatingComposerView: View {
                         submit()
                     }
 
-                    HStack(spacing: 6) {
-                        Text(voice.isListening && !voice.liveTranscript.isEmpty ? "🎙 \(voice.liveTranscript)" : viewModel.statusText)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                    HStack(spacing: 5) {
+                        if viewModel.isRunning, let activity = viewModel.liveActivity {
+                            Image(systemName: activity.icon)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(activityTint(for: activity.phase))
+                                .symbolEffect(.pulse, isActive: activity.phase == .thinking || activity.phase == .observing || activity.phase == .aiming)
+                            Text(activity.text)
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(.primary.opacity(0.86))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .id(activity.text)
+                                .transition(.opacity)
+                            if let step = activity.step, step > 0 {
+                                Text("#\(step)")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(.primary.opacity(0.07), in: Capsule())
+                            }
+                        } else if voice.isListening && !voice.liveTranscript.isEmpty {
+                            Text("🎙 \(voice.liveTranscript)")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(.cyan)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else {
+                            Text(viewModel.statusText)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
+                    .animation(.easeInOut(duration: 0.16), value: viewModel.liveActivity?.text)
+                }
+
+                if !viewModel.chatMessages.isEmpty {
+                    Button {
+                        viewModel.showChatHistory.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: viewModel.showChatHistory ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("\(viewModel.chatMessages.count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundStyle(viewModel.showChatHistory ? .cyan : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(viewModel.showChatHistory ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(viewModel.showChatHistory ? "Hide chat history" : "Show chat history (\(viewModel.chatMessages.count) messages)")
+                    .accessibilityLabel("Toggle chat history")
+                }
+
+                if !viewModel.isRunning && (!viewModel.chatMessages.isEmpty || viewModel.conversationSubject != nil) {
+                    Button {
+                        viewModel.onNewConversation?()
+                        isInputFocused = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("New chat (/new)" + (viewModel.conversationSubject.map { " · Current: " + $0 } ?? ""))
+                    .accessibilityLabel("New conversation")
                 }
 
                 // Speed Tier Quick Switcher
@@ -117,6 +246,7 @@ public struct FloatingComposerView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help(viewModel.speedTier.explanation)
 
                 // Voice Toggle
                 Button {
@@ -127,9 +257,13 @@ public struct FloatingComposerView: View {
                         .foregroundStyle(voice.isListening ? .cyan : .primary)
                         .frame(width: 28, height: 28)
                         .background(voice.isListening ? Color.cyan.opacity(0.18) : Color.primary.opacity(0.07), in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.cyan.opacity(voice.isListening ? Double(0.35 + voice.audioLevel * 0.65) : 0), lineWidth: 1.5)
+                        )
                 }
                 .buttonStyle(.plain)
-                .help("Toggle Voice Steering")
+                .help("Live Voice Mode (⌃⇧Space) — talk continuously while Use works")
 
                 // Submit / Stop Button
                 if viewModel.isRunning {
@@ -210,6 +344,74 @@ public struct FloatingComposerView: View {
             )
             .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
 
+            // Skydive-style Live Voice Strip (visible while hands-free mic is on so you see live speech alongside agent progress)
+            if voice.isListening {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(voice.isSpeaking ? Color.cyan : Color.cyan.opacity(0.55))
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(1.0 + CGFloat(voice.audioLevel) * 0.65)
+                        .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
+                    if !voice.liveTranscript.isEmpty {
+                        Text("„\(voice.liveTranscript)“")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    } else if voice.isTranscribing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                        Text("Transkribiert…")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
+                    } else if voice.isSpeaking {
+                        HStack(spacing: 2) {
+                            ForEach(0..<3, id: \.self) { idx in
+                                Capsule()
+                                    .fill(Color.cyan)
+                                    .frame(width: 2.5, height: max(4, min(13, 4 + CGFloat(voice.audioLevel) * (idx == 1 ? 14 : 9))))
+                                    .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
+                            }
+                        }
+                        Text("Hört zu…")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    } else if let sent = voice.lastSentUtterance {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.green)
+                        Text(sent)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(viewModel.isRunning ? "Live Voice · sprich jederzeit weiter („Stopp“ hält an)" : "Live Voice · sprich einfach los (⌃⇧Space aus)")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        viewModel.onToggleVoice?()
+                    } label: {
+                        Image(systemName: "mic.slash")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Turn off Live Voice")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.cyan.opacity(voice.isSpeaking ? 0.45 : 0.2), lineWidth: 0.9))
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             if let skill = viewModel.suggestion, !viewModel.isRunning {
                 HStack {
                     Image(systemName: "bolt.fill").foregroundStyle(.teal)
@@ -273,8 +475,99 @@ public struct FloatingComposerView: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
+            // Expandable Multi-Turn Chat History Card
+            if viewModel.showChatHistory && !viewModel.chatMessages.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                        Text("Chat (\(viewModel.chatMessages.count))")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !viewModel.isRunning {
+                            Button("New Chat") {
+                                viewModel.onNewConversation?()
+                                isInputFocused = true
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                        }
+                        Button {
+                            viewModel.showChatHistory = false
+                        } label: {
+                            Image(systemName: "chevron.up.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Collapse chat history")
+                    }
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(viewModel.chatMessages) { msg in
+                                    VStack(alignment: msg.role == .user ? .trailing : .leading, spacing: 3) {
+                                        HStack {
+                                            if msg.role == .user { Spacer(minLength: 44) }
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(msg.text)
+                                                    .font(.system(size: 12.5, weight: msg.role == .user ? .medium : .regular, design: .rounded))
+                                                    .foregroundStyle(.primary)
+                                                    .textSelection(.enabled)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                if let actions = msg.actionsSummary, !actions.isEmpty {
+                                                    Text(actions)
+                                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(2)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                msg.role == .user ? Color.blue.opacity(0.18) : Color.primary.opacity(0.06),
+                                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            )
+                                            if msg.role == .assistant { Spacer(minLength: 44) }
+                                        }
+                                    }
+                                    .id(msg.id)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: viewModel.researchText == nil ? 230 : 120)
+                        .onChange(of: viewModel.chatMessages.count) { _, _ in
+                            if let last = viewModel.chatMessages.last {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    proxy.scrollTo(last.id, anchor: .bottom)
+                                }
+                            }
+                        }
+                        .onAppear {
+                            if let last = viewModel.chatMessages.last {
+                                proxy.scrollTo(last.id, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             // Floating On-Screen Liquid Glass Response Box (Skydive-style full answer card)
-            if let response = viewModel.responseText, !response.isEmpty {
+            if !viewModel.showChatHistory, let response = viewModel.responseText, !response.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
@@ -409,6 +702,17 @@ public struct FloatingComposerView: View {
         }
     }
 
+    private func activityTint(for phase: LiveActivity.Phase) -> Color {
+        switch phase {
+        case .observing: return .cyan
+        case .thinking: return .purple
+        case .aiming: return .orange
+        case .acting: return .blue
+        case .waiting: return .secondary
+        case .steering: return .teal
+        }
+    }
+
     private func metricChip(_ label: String, _ value: String) -> some View {
         HStack(spacing: 3) {
             Text(label)
@@ -443,8 +747,15 @@ public struct SettingsPayload: Sendable {
     public var customModel: String
     public var customEndpointURLString: String
     public var openRouterRouting: OpenRouterProviderRouting
+    public var automaticRouting = true
+    public var lookahead = true
+    public var recoveryModel = ""
+    public var desktopProtocol: DesktopProtocol = .automatic
     public var openRouterCustomProvider: String
     public var speedTier: SpeedTier
+    public var voiceEngineMode: VoiceEngineMode = .hybridOpenRouter
+    public var voiceTranscriptionModel: String = VoiceTranscriptionConfig.defaultModel
+    public var voiceLanguage: VoiceLanguage = .auto
     public var showTimingHUD: Bool
     public var autoLearnEnabled: Bool
     public var customInstructions: String
@@ -514,6 +825,9 @@ public struct SettingsSheetView: View {
     public var onClose: () -> Void
 
     private static let openRouterSuggestedModels: [String] = [
+        ProviderPreset.openRouter.defaultModel,
+        "anthropic/claude-haiku-5.5",
+        "meta/muse-ember-1.1",
         "thinkingmachines/inkling-2-small",
         "google/gemini-2.5-flash",
         "openai/gpt-6.1-terra",
@@ -587,13 +901,53 @@ public struct SettingsSheetView: View {
                     TextField("Chat Completions URL", text: $payload.customEndpointURLString)
                 }
 
+                Picker("Desktop commands", selection: $payload.desktopProtocol) {
+                    ForEach(DesktopProtocol.allCases, id: \.self) { mode in
+                        Text(mode.rawValue.capitalized).tag(mode)
+                    }
+                }
+                Toggle("Adjust reasoning and recover from failed steps", isOn: $payload.automaticRouting)
+                if payload.automaticRouting && payload.provider == .openRouter && payload.openRouterRouting == .autoLatency {
+                    TextField("Recovery model (optional)", text: $payload.recoveryModel)
+                    Text("After three failed steps this model can receive the task and current screen through OpenRouter. Clear to keep one model.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("Plan ahead while applications load", isOn: $payload.lookahead)
                 Picker("Speed Tier", selection: $payload.speedTier) {
                     ForEach(SpeedTier.allCases, id: \.self) { tier in
                         Text(tier.displayName).tag(tier)
                     }
                 }
                 .pickerStyle(.segmented)
+                Text(payload.speedTier.explanation)
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Show AVASTiming Latency & Cache HUD", isOn: $payload.showTimingHUD)
+            }
+
+            Section("Live Voice & Transcription (⌃⇧Space)") {
+                Picker("Transcription Engine", selection: $payload.voiceEngineMode) {
+                    ForEach(VoiceEngineMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Picker("Voice Language", selection: $payload.voiceLanguage) {
+                    ForEach(VoiceLanguage.allCases, id: \.self) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                if payload.voiceEngineMode == .hybridOpenRouter {
+                    HStack {
+                        TextField("OpenRouter STT Model", text: $payload.voiceTranscriptionModel)
+                        Menu("Presets") {
+                            ForEach(VoiceTranscriptionConfig.suggestedModels, id: \.self) { slug in
+                                Button(slug) { payload.voiceTranscriptionModel = slug }
+                            }
+                        }
+                        .fixedSize()
+                    }
+                    Text("Uses your OpenRouter API key with language-agnostic acoustic VAD. Auto detects German, English & mixed speech seamlessly (~400 ms); local on-device speech provides <150 ms 'Stop/Stopp' barge-in.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section("macOS Permissions (Required)") {

@@ -4,10 +4,11 @@ import Foundation
 public enum LocalCommand: Equatable, Sendable {
     case waitFor(Condition, String)
     case press(String)
+    case appMenu(String)
     case focus(String)
     case pin(String, String)
     case ifExists(String), otherwise, endIf
-    case invalid
+    case invalid, invalidTiming
 
     public enum Condition: String, Sendable { case element, focused, window, changed, settled, app }
 
@@ -21,6 +22,7 @@ public enum LocalCommand: Equatable, Sendable {
             let target = parts.dropFirst().first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: " \"")) } ?? ""
             let needsTarget = kind != .settled && kind != .changed
             return needsTarget == target.isEmpty ? .invalid : .waitFor(kind, target)
+        case "app_menu": return query.isEmpty ? .invalid : .appMenu(query)
         case "activate": return query.isEmpty ? .invalid : .press(query)
         case "click" where args.hasPrefix("#"): return .press(query)
         case "focus": return query.isEmpty ? .invalid : .focus(query)
@@ -38,6 +40,7 @@ public enum LocalCommand: Equatable, Sendable {
     public var description: String {
         switch self {
         case let .waitFor(kind, query): return "await \(kind.rawValue) \(query)"
+        case let .appMenu(query): return "app_menu \(query)"
         case let .press(query): return "activate \(query)"
         case let .focus(query): return "focus \(query)"
         case let .pin(query, text): return "pin \(query) | \(text)"
@@ -45,6 +48,7 @@ public enum LocalCommand: Equatable, Sendable {
         case .otherwise: return "else"
         case .endIf: return "end"
         case .invalid: return "invalid command"
+        case .invalidTiming: return "Invalid timing. Use rhythm CYCLES KEY:MS [KEY+KEY:MS ...], 1–64 cycles, 1–16 phases of at least 25 ms, 45000 ms total maximum. Letters, arrows and space only."
         }
     }
 }

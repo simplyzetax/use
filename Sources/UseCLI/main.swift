@@ -16,6 +16,10 @@ struct UseCLI {
         }
 
         switch cmd {
+        case "model-check":
+            do { try await ModelCheck.run(Array(args.dropFirst())) }
+            catch { fputs("Model check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+
         case "benchmark":
             let root = args.dropFirst().first.map { URL(fileURLWithPath: $0) } ??
                 URL.applicationSupportDirectory.appendingPathComponent("Use/Traces")
@@ -87,6 +91,7 @@ struct UseCLI {
         use-cli — Headless verification tool for Use (Skydive-class macOS agent)
 
         Commands:
+          model-check COUNT MODEL...  Compare first clicks on generated screens via OpenRouter (billable, 1–50 cases per model)
           benchmark [trace-folder]    Summarize local timings by model without network calls
           permissions                 Check Screen Recording, Accessibility, and Secure Input status
           inspect                     Capture & prune frontmost app AXUIElement tree (9-stage pipeline)

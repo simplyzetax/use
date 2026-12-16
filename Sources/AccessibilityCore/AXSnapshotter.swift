@@ -50,6 +50,25 @@ public struct UIElementNode: Sendable, Equatable {
         !(title?.isEmpty ?? true) || !(value?.isEmpty ?? true) || !(descriptionText?.isEmpty ?? true) || !(url?.isEmpty ?? true)
     }
 
+    public var webDocument: UIElementNode? {
+        if role == "AXWebArea" { return self }
+        for child in children { if let page = child.webDocument { return page } }
+        return nil
+    }
+
+    public var webOrigin: String? {
+        guard let raw = webDocument?.url, let components = URLComponents(string:raw),
+              let scheme = components.scheme, let host = components.host else { return nil }
+        return scheme.lowercased() + "://" + host.lowercased() + (components.port.map { ":\($0)" } ?? "")
+    }
+
+    public func nativeControl(_ selector: String) -> [UIElementNode] {
+        guard role != "AXWebArea" else { return [] }
+        let match = selector.hasPrefix("#") ? Int(selector.dropFirst()) == id :
+            (!label.isEmpty && label.caseInsensitiveCompare(selector) == .orderedSame)
+        return (match && isEnabled && isInteractiveRole ? [self] : []) + children.flatMap { $0.nativeControl(selector) }
+    }
+
     public var isInteractiveRole: Bool {
         switch role {
         case "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton",
@@ -77,6 +96,34 @@ extension UIElementNode {
             (!selector.isEmpty && label.caseInsensitiveCompare(selector) == .orderedSame)
         return (direct && isEnabled ? [self] : []) + children.flatMap { $0.matches(selector) }
     }
+
+    /// Finds the cleanest human-readable label for the interactive element at/near a picture point.
+    public func nearestLabel(to picturePoint: CGPoint, transform: CoordinateTransform?) -> String? {
+        var bestLabel: String?
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        func walk(_ node: UIElementNode) {
+            if let frame = node.frame, frame.width > 4, frame.height > 4, !node.label.isEmpty {
+                let r = transform?.toPictureRect(desktopRect: frame) ?? frame
+                // Ignore giant container wrappers (e.g. broken 260px comboboxes or whole windows)
+                if r.width <= 420 && r.height <= 90 {
+                    let expanded = r.insetBy(dx: -12, dy: -12)
+                    if expanded.contains(picturePoint) {
+                        let dist = hypot(picturePoint.x - r.midX, picturePoint.y - r.midY)
+                        let areaPenalty = (r.width * r.height) / 5000.0
+                        let roleBonus: CGFloat = node.isInteractiveRole ? 0 : 18
+                        let score = dist + areaPenalty + roleBonus
+                        if score < bestScore {
+                            bestScore = score
+                            bestLabel = node.label
+                        }
+                    }
+                }
+            }
+            for child in node.children { walk(child) }
+        }
+        walk(self)
+        return bestLabel
+    }
 }
 
 public struct AccessibilitySnapshot: Sendable {
@@ -91,36 +138,106 @@ public struct AccessibilitySnapshot: Sendable {
 
     /// Renders a ultra-compact list of interactive clickable elements (buttons, fields, links, tabs, menu items)
     /// with exact picture-pixel center coordinates so the VLM never misses small UI targets!
-    public func renderInteractiveSummary(transform: CoordinateTransform?, maxElements: Int = 48) -> String {
+    /// When the window hosts embedded web content (`AXWebArea`), elements are tagged `[app]` vs `[page]`
+    /// so the model always distinguishes native app chrome from web page content on any browser or host app.
+    public func renderInteractiveSummary(transform: CoordinateTransform?, maxElements: Int = 72, nativeOnly: Bool = false) -> String {
         guard let root else { return "" }
         let picBounds: CGRect? = transform.map { CGRect(origin: .zero, size: $0.pictureSize) }
+        let tagOwnership = !nativeOnly && root.webDocument != nil
         var items: [String] = []
-        func collect(_ node: UIElementNode) {
-            guard items.count < maxElements else { return }
-            if node.isInteractiveRole && node.isEnabled, let frame = node.frame, frame.width > 4, frame.height > 4 {
-                let r = transform?.toPictureRect(desktopRect: frame) ?? frame
-                let inBounds: Bool
-                if let picBounds {
-                    inBounds = r.midX >= 0 && r.midY >= 0 && r.midX <= picBounds.width && r.midY <= picBounds.height
-                } else {
-                    inBounds = r.midX >= 0 && r.midY >= 0
+
+        func tightChildTarget(in node: UIElementNode, parentRect: CGRect, depth: Int = 0) -> CGRect? {
+            guard depth < 3 else { return nil }
+            var bestHeading: CGRect?
+            var bestInput: CGRect?
+            var bestText: CGRect?
+            for child in node.children {
+                if let cf = child.frame, cf.width > 6, cf.height > 4 {
+                    let cr = transform?.toPictureRect(desktopRect: cf) ?? cf
+                    if cr.height >= 6, cr.height <= 42, cr.width >= 8, cr.intersects(parentRect) {
+                        switch child.role {
+                        case "AXHeading":
+                            if bestHeading == nil || cr.width > bestHeading!.width { bestHeading = cr }
+                        case "AXTextField", "AXSearchField", "AXButton":
+                            if bestInput == nil || cr.width > bestInput!.width { bestInput = cr }
+                        case "AXStaticText":
+                            if bestText == nil || cr.width > bestText!.width { bestText = cr }
+                        default: break
+                        }
+                    }
                 }
-                if inBounds {
-                    let role = node.role.hasPrefix("AX") ? String(node.role.dropFirst(2)) : node.role
-                    let label = node.title ?? node.descriptionText ?? node.value ?? ""
-                    let clean = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty || role == "TextField" || role == "TextArea" || role == "SearchField" {
-                        let clipped = clean.count > 44 ? String(clean.prefix(44)) + "…" : clean
-                        let focusTag = node.isFocused ? "*" : ""
-                        items.append("#\(node.id) \(role)\(focusTag) \"\(clipped)\" @(\(Int(r.midX)),\(Int(r.midY)))")
+                if let nested = tightChildTarget(in: child, parentRect: parentRect, depth: depth + 1) {
+                    if bestHeading == nil { bestHeading = nested }
+                }
+            }
+            return bestHeading ?? bestInput ?? bestText
+        }
+
+        func collect(_ node: UIElementNode, insideWeb: Bool, insideNativeList: Bool) {
+            guard items.count < maxElements, !nativeOnly || node.role != "AXWebArea" else { return }
+            let inWeb = insideWeb || node.role == "AXWebArea"
+            let inNativeList = !inWeb && (insideNativeList || ["AXList", "AXOutline", "AXTabGroup"].contains(node.role))
+            let isNativeSidebarRow = inNativeList && ["AXStaticText", "AXGroup"].contains(node.role) && node.children.isEmpty
+            if (node.isInteractiveRole || isNativeSidebarRow) && node.isEnabled, let frame = node.frame, frame.width > 4, frame.height > 4 {
+                let rawRect = transform?.toPictureRect(desktopRect: frame) ?? frame
+                let skipOversizedRow = isNativeSidebarRow && (rawRect.height > 40 || rawRect.width > 260)
+                if !skipOversizedRow {
+                    var targetRect = rawRect
+                    var posUnreliable = false
+                    if rawRect.height > 34 {
+                        if let refined = tightChildTarget(in: node, parentRect: rawRect) {
+                            targetRect = refined
+                        } else if ["AXComboBox", "AXPopUpButton"].contains(node.role) && rawRect.height > 90 {
+                            // WebKit/Chromium combobox portals often report a giant 250px+ bounding box whose
+                            // geometric center lands on an unrelated control above or below the real input!
+                            posUnreliable = true
+                        }
+                    }
+                    let inBounds: Bool
+                    if let picBounds {
+                        inBounds = targetRect.midX >= 0 && targetRect.midY >= 0 && targetRect.midX <= picBounds.width && targetRect.midY <= picBounds.height
+                    } else {
+                        inBounds = targetRect.midX >= 0 && targetRect.midY >= 0
+                    }
+                    if inBounds || posUnreliable {
+                        let role = isNativeSidebarRow ? "TabItem" : (node.role.hasPrefix("AX") ? String(node.role.dropFirst(2)) : node.role)
+                        let label = node.title ?? node.descriptionText ?? node.value ?? ""
+                        let clean = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty || role == "TextField" || role == "TextArea" || role == "SearchField" {
+                            let clipped = clean.count > 44 ? String(clean.prefix(44)) + "…" : clean
+                            let state: String
+                            switch node.role {
+                            case "AXCheckBox", "AXSwitch", "AXRadioButton":
+                                switch node.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                                case "1", "true": state = " [on]"
+                                case "0", "false": state = " [off]"
+                                case let val? where !val.isEmpty && val != clean.lowercased():
+                                    state = " value=" + String(val.prefix(30))
+                                default: state = ""
+                                }
+                            case "AXPopUpButton", "AXComboBox", "AXSlider":
+                                if let val = node.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !val.isEmpty, val != clean {
+                                    state = " value=" + String(val.prefix(36))
+                                } else {
+                                    state = ""
+                                }
+                            default:
+                                state = ""
+                            }
+                            let focusTag = (node.isFocused ? "*" : "") + state
+                            let ownerTag = tagOwnership ? (inWeb ? "[page] " : "[app] ") : ""
+                            let coordTag = posUnreliable ? "[pos unreliable — use click_text]" : "@(\(Int(targetRect.midX)),\(Int(targetRect.midY)))"
+                            items.append("#\(node.id) \(ownerTag)\(role)\(focusTag) \"\(clipped)\" \(coordTag)")
+                        }
                     }
                 }
             }
             for child in node.children {
-                collect(child)
+                collect(child, insideWeb: inWeb, insideNativeList: inNativeList)
             }
         }
-        collect(root)
+        collect(root, insideWeb: false, insideNativeList: false)
         return items.joined(separator: "\n")
     }
 
@@ -206,7 +323,7 @@ public struct UIElementTreePruner: Sendable {
         var copy = node
         if let raw = copy.url, let comps = URLComponents(string: raw), let host = comps.host {
             let path = comps.path.count > 40 ? String(comps.path.prefix(40)) + "…" : comps.path
-            copy.url = "\(host)\(path)"
+            copy.url = copy.role == "AXWebArea" ? (node.webOrigin ?? host) : "\(host)\(path)"
         }
         copy.children = copy.children.map { shortenURLs($0) }
         return copy
@@ -354,7 +471,8 @@ public final class AXSnapshotter: @unchecked Sendable {
     private var cached: (time: Double, sample: Double, snapshot: AccessibilitySnapshot)?
     private var owner: pid_t = -1
 
-    public func liveNode(_ id: Int, pid: pid_t, focus: Bool? = nil, expected: UIElementNode? = nil) -> UIElementNode? {
+    public func liveNode(_ id: Int, pid: pid_t, focus: Bool? = nil, expected: UIElementNode? = nil, nativeOnly: Bool = false) -> UIElementNode? {
+        guard pid != getpid() else { return nil }
         graphLock.lock()
         defer { graphLock.unlock() }
         guard pid == owner, let element = handles[id], let currentWindow else { return nil }
@@ -374,6 +492,7 @@ public final class AXSnapshotter: @unchecked Sendable {
             isFocused: copyBoolAttribute(element, kAXFocusedAttribute as CFString) ?? false,
             frame: frame)
         if let expected, node.role != expected.role || node.label != expected.label { return nil }
+        if nativeOnly && !Self.isNative(element, window: currentWindow) { return nil }
         if let focus {
             guard node.isInteractiveRole, !Self.isSecureInputActive(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
@@ -385,6 +504,56 @@ public final class AXSnapshotter: @unchecked Sendable {
             }
         }
         return node
+    }
+
+    /// Re-walk live parents since a page can replace a control between
+    /// the snapshot and dispatch. Missing ancestry is not proof of ownership.
+    private static func isNative(_ element: AXUIElement, window: AXUIElement) -> Bool {
+        var current = element
+        for _ in 0..<32 {
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role) == .success,
+                  let name = role as? String, name != "AXWebArea" else { return false }
+            if CFEqual(current, window) { return name == "AXWindow" }
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            current = parent as! AXUIElement
+        }
+        return false
+    }
+
+    /// Dialog commands from the running application's own macOS menu.
+    /// No screen coordinates, localized label tables or synthetic hotkeys.
+    private func appMenuItems(_ pid: pid_t) -> [(String, AXUIElement)] {
+        guard pid != getpid() else { return [] }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        func children(_ item: AXUIElement) -> [AXUIElement] {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &value) == .success else { return [] }
+            return value as? [AXUIElement] ?? []
+        }
+        var bar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success,
+              let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
+        let entries = children(bar as! AXUIElement)
+        guard entries.count > 1, let menu = children(entries[1]).first else { return [] }
+        return children(menu).compactMap { item in
+            guard let title = copyStringAttribute(item,kAXTitleAttribute as CFString),
+                  title.hasSuffix("…") || title.hasSuffix("..."),
+                  copyBoolAttribute(item,kAXEnabledAttribute as CFString) == true else { return nil }
+            return (title,item)
+        }
+    }
+
+    public func appMenuTitles(_ pid: pid_t) -> [String] { appMenuItems(pid).map { $0.0 } }
+
+    public func openMenuDialog(_ title: String, pid: pid_t) -> Bool {
+        let matches = appMenuItems(pid).filter { $0.0 == title }
+        guard matches.count == 1, !Self.isSecureInputActive(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        return AXUIElementPerformAction(matches[0].1, kAXPressAction as CFString) == .success
     }
 
     private let pruner = UIElementTreePruner()
@@ -408,9 +577,14 @@ public final class AXSnapshotter: @unchecked Sendable {
         let t0 = ProcessInfo.processInfo.systemUptime
         let secureInput = Self.isSecureInputActive()
 
-        guard let app = targetApp ?? NSWorkspace.shared.frontmostApplication else {
+        // NEVER run AXUIElement queries against our own PID (especially off-main-thread!):
+        // HIServices short-circuits same-process AX calls directly into AppKit/SwiftUI's
+        // AccessibilityNode on the caller thread, causing a SIGSEGV data race in SwiftUICore!
+        let myPID = getpid()
+        let candidate = targetApp ?? NSWorkspace.shared.frontmostApplication
+        guard let app = candidate, app.processIdentifier != myPID, !app.isTerminated else {
             return AccessibilitySnapshot(
-                appName: "Unknown",
+                appName: "Desktop",
                 bundleID: nil,
                 windowTitle: nil,
                 isSecureInputActive: secureInput,
@@ -506,7 +680,9 @@ public final class AXSnapshotter: @unchecked Sendable {
         let role = read(0) as? String ?? "AXUnknown"
         let subrole = read(1) as? String
         let title = read(2) as? String
-        let value = read(3) as? String
+        let rawValue = read(3)
+        let toggle = ["AXRadioButton","AXCheckBox","AXSwitch"].contains(role)
+        let value = rawValue as? String ?? (toggle ? (rawValue as? NSNumber)?.stringValue : nil)
         let desc = read(4) as? String
         let link = read(5)
         let url = link as? String ?? (link as? URL)?.absoluteString

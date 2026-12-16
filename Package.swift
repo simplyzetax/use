@@ -115,6 +115,7 @@ let package = Package(
                 "AccessibilityCore",
                 "MemoryStore",
                 "CerebrasEngine",
+                "VoiceCore",
                 "OverlayUI",
             ],
             path: "Tests/UseTests"

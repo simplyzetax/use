@@ -16,6 +16,14 @@ public enum SpeedTier: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    public var explanation: String {
+        switch self {
+        case .fastest: return "Instant cursor movement. Minimal reasoning by default."
+        case .balanced: return "Visible cursor movement. Light planning, then fast actions."
+        case .careful: return "Slower cursor movement. More reasoning and extra checks for some send shortcuts."
+        }
+    }
+
     public var defaultCursorSpeed: CursorSpeed {
         switch self {
         case .fastest: return .fast
@@ -370,6 +378,7 @@ public struct CoordinateTransform: Sendable, Equatable {
 public enum DesktopAction: Sendable, Equatable {
     case move(x: Double, y: Double, relative: Bool, speed: Double?)
     case click(button: MouseButton, count: Int, point: CGPoint?)
+    case clickText(query: String, button: MouseButton, count: Int, near: CGPoint?)
     case drag(from: CGPoint?, to: CGPoint, button: MouseButton, speed: Double?)
     case scroll(dy: Int, dx: Int, point: CGPoint?)
     case press(keys: [String])
@@ -407,6 +416,10 @@ public enum DesktopAction: Sendable, Equatable {
         case let .click(btn, count, _):
             let prefix = count == 2 ? "Double-click" : (count == 3 ? "Triple-click" : "Click")
             return btn == .left ? prefix : "\(prefix) (\(btn.rawValue))"
+        case let .clickText(query, btn, count, _):
+            let prefix = count == 2 ? "Double-click text" : (count == 3 ? "Triple-click text" : "Click text")
+            let clipped = query.count > 28 ? String(query.prefix(28)) + "…" : query
+            return btn == .left ? "\(prefix) \"\(clipped)\"" : "\(prefix) (\(btn.rawValue)) \"\(clipped)\""
         case let .drag(_, to, _, _):
             return "Drag to \(Int(to.x)), \(Int(to.y))"
         case let .scroll(dy, dx, _):

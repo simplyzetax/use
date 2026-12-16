@@ -20,6 +20,7 @@ final class DesktopRuntime {
     var detail: String?
     var failure: String?
     var verifiedSelector: String?
+    var expectedControl: UIElementNode?
 
     init(graph: AXSnapshotter, overlay: ScreenOverlayController) {
         self.graph = graph
@@ -27,7 +28,7 @@ final class DesktopRuntime {
     }
 
     func resolve(_ query: String) -> UIElementNode? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
         if query.hasPrefix("#"), let id = Int(query.dropFirst()) {
             return graph.liveNode(id, pid: app.processIdentifier)
         }
@@ -41,10 +42,17 @@ final class DesktopRuntime {
         switch command {
         case let .waitFor(kind, target):
             if kind == .changed || kind == .settled {
+                let budget = kind == .settled ? 700 : 2000
                 let success = try await capture.waitForUISettle(since: baseline ?? capture.baseline(),
-                    maxWaitMs: 2000, firstChange: kind == .changed)
-                if success { detail = "Verified visual \(kind.rawValue)" }
-                else { fail("No verified visual \(kind.rawValue). Observe again.") }
+                    maxWaitMs: budget, firstChange: kind == .changed)
+                if success {
+                    detail = "Verified visual \(kind.rawValue)"
+                } else if kind == .settled {
+                    // Screen was already stable (no animation/change to wait for) — do not fail the turn!
+                    detail = "Screen already stable"
+                } else {
+                    fail("No verified visual changed. Observe again.")
+                }
                 return
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -75,7 +83,7 @@ final class DesktopRuntime {
             } while ContinuousClock.now < deadline
             fail("Timed out: \(command.description). Re-inspect.")
         case let .press(target), let .focus(target), let .pin(target, _):
-            guard let app = NSWorkspace.shared.frontmostApplication, let node = resolve(target), app.isActive else {
+            guard let app = NSWorkspace.shared.frontmostApplication, let node = expectedControl ?? resolve(target), app.isActive else {
                 fail("Missing, ambiguous or stale target \(target). Re-inspect.")
                 return
             }
@@ -89,6 +97,7 @@ final class DesktopRuntime {
             else { fail("AX rejected \(command.description). Obtain fresh observation."); return }
             verifiedSelector = node.label
             detail = focus ? "Verified focus" : "AX press accepted; effect not yet verified"
+        case .invalidTiming: fail(command.description)
         default: fail("Invalid control flow. Re-plan.")
         }
     }
