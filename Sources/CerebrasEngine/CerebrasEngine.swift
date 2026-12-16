@@ -140,6 +140,8 @@ public struct EngineConfiguration: Sendable {
     public var recoveryModel = "anthropic/claude-haiku-5.5"
     public var desktopProtocol: DesktopProtocol = .automatic
     public var lookahead = true
+    public var clefReflexEnabled = true
+    public var clefOpenRouterApiKey = ""
     var profile: ModelProfile?
     var capabilities: ModelProfile? {
         provider == .openRouter ? (profile ?? ModelProfile.known(model)) : nil
@@ -267,6 +269,7 @@ public enum SystemPromptBuilder {
         - inspect                    Request a pruned macOS Accessibility (AXUIElement) tree + selected text of the frontmost window when pixel vision alone is ambiguous.
         - await element LABEL / await focused LABEL / await window TITLE / await app NAME. Wait for a specific UI condition, then continue locally. Use exact accessible labels or #IDs. On timeout, remaining commands are skipped.
         - await settled / await changed   Wait for a visual change and stability when the target is unknown. Prefer a specific condition. Never guess a sleep duration.
+        - await "CONDITION"          Semantic visual wait (powered by Clef 2): watches local screen changes and verifies when a visual condition becomes true (e.g. `await "Thread finished working"`, `await "Search results loaded"`, `await "Upload complete"`). Prefer this over repeating `await changed` when monitoring progress or waiting for a slow page/task!
         - activate #ID / focus #ID   Press a visible target or focus an input by ID or exact accessible name. Prefer these over coordinates.
         - if_exists LABEL / else / end    Separate command lines for conditional execution in this same turn. Close every branch before done.
         - pin #ID | TEXT             Attach a short live label to an accessible item. Use for virtual columns, prices and annotations that should follow scrolling. One per item. {value} updates from the target.

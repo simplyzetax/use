@@ -12,7 +12,33 @@ public struct LiveActivity: Equatable, Sendable {
         case aiming
         case acting
         case waiting
+        case reflex
         case steering
+
+        public var shortLabel: String {
+            switch self {
+            case .observing: return "Look"
+            case .thinking: return "Plan"
+            case .aiming: return "Aim"
+            case .acting: return "Act"
+            case .waiting: return "Wait"
+            case .reflex: return "Reflex"
+            case .steering: return "Steer"
+            }
+        }
+
+        public var isSubstantive: Bool {
+            switch self {
+            case .acting, .aiming, .waiting, .reflex, .steering: return true
+            case .observing, .thinking: return false
+            }
+        }
+    }
+
+    public enum Priority: Int, Sendable {
+        case low = 0      // boilerplate observing/planning/thought hints — never overwrite recent real action
+        case normal = 1   // real user-meaningful actions — dwell-stabilized so you can actually read them
+        case high = 2     // steering, confirmations, semantic waits, Clef reflexes — show immediately
     }
 
     public let phase: Phase
@@ -55,7 +81,11 @@ public final class ComposerViewModel: ObservableObject {
     @Published public var orbState: OrbState = .idle
     @Published public var statusText: String = "Ready · Ctrl+Space"
     @Published public var liveActivity: LiveActivity?
+    @Published public var previousActivity: String?
     @Published public var isRunning: Bool = false
+    private var lastActivityShownAt: Double = -Double.infinity
+    private var pendingActivity: LiveActivity?
+    private var pendingActivityTask: Task<Void, Never>?
     @Published public var conversationSubject: String?
     @Published public var chatMessages: [ChatMessage] = []
     @Published public var showChatHistory: Bool = false
@@ -107,11 +137,79 @@ public final class ComposerViewModel: ObservableObject {
         }
     }
 
-    public func setActivity(_ phase: LiveActivity.Phase, icon: String, text: String, step: Int? = nil) {
+    public func resetActivityTrail() {
+        pendingActivityTask?.cancel()
+        pendingActivityTask = nil
+        pendingActivity = nil
+        previousActivity = nil
+        liveActivity = nil
+        lastActivityShownAt = -Double.infinity
+    }
+
+    public func setActivity(
+        _ phase: LiveActivity.Phase,
+        icon: String,
+        text: String,
+        step: Int? = nil,
+        priority: LiveActivity.Priority = .normal
+    ) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        liveActivity = LiveActivity(phase: phase, icon: icon, text: clean, step: step)
-        statusText = clean
+        let next = LiveActivity(phase: phase, icon: icon, text: clean, step: step)
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastActivityShownAt
+
+        // Never overwrite a real readable action with transient "Checking…" / "Planning…" boilerplate
+        if priority == .low, let current = liveActivity, current.phase.isSubstantive, elapsed < 1.5 {
+            if let step, step != current.step {
+                liveActivity = LiveActivity(phase: current.phase, icon: current.icon, text: current.text, step: step)
+            }
+            return
+        }
+
+        // Ignore duplicate consecutive text
+        if let current = liveActivity, current.text == clean {
+            if current.phase != phase || current.step != step {
+                liveActivity = next
+            }
+            return
+        }
+
+        // Enforce a calm minimum readable dwell (~820 ms) on normal bursts so steps never flash unreadably!
+        let minDwell: Double = priority == .high ? 0.0 : (priority == .low ? 1.0 : 0.82)
+        if liveActivity != nil, elapsed < minDwell {
+            pendingActivity = next
+            if pendingActivityTask == nil {
+                let waitNs = UInt64(max(0.05, minDwell - elapsed) * 1_000_000_000)
+                pendingActivityTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: waitNs)
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingActivityTask = nil
+                    if let queued = self.pendingActivity {
+                        self.pendingActivity = nil
+                        self.commitActivity(queued)
+                    }
+                }
+            }
+            return
+        }
+
+        pendingActivityTask?.cancel()
+        pendingActivityTask = nil
+        pendingActivity = nil
+        commitActivity(next)
+    }
+
+    private func commitActivity(_ next: LiveActivity) {
+        if let current = liveActivity,
+           current.phase.isSubstantive,
+           current.text != next.text
+        {
+            previousActivity = current.text
+        }
+        liveActivity = next
+        statusText = next.text
+        lastActivityShownAt = ProcessInfo.processInfo.systemUptime
     }
 }
 
@@ -151,19 +249,52 @@ public struct FloatingComposerView: View {
                         submit()
                     }
 
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         if viewModel.isRunning, let activity = viewModel.liveActivity {
-                            Image(systemName: activity.icon)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(activityTint(for: activity.phase))
-                                .symbolEffect(.pulse, isActive: activity.phase == .thinking || activity.phase == .observing || activity.phase == .aiming)
+                            let tint = activityTint(for: activity.phase)
+                            // Calm, instantly scannable phase badge (Plan / Act / Wait / Reflex / Aim / Steer)
+                            HStack(spacing: 3) {
+                                Image(systemName: activity.icon)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .symbolEffect(.pulse, isActive: activity.phase == .thinking || activity.phase == .observing || activity.phase == .waiting || activity.phase == .reflex)
+                                Text(activity.phase.shortLabel)
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            }
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .fixedSize()
+
+                            // Previous completed real step stays calmly visible as a muted breadcrumb!
+                            if let prev = viewModel.previousActivity {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(.secondary.opacity(0.75))
+                                    Text(prev)
+                                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                        .foregroundStyle(.secondary.opacity(0.8))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: 118, alignment: .leading)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 8, weight: .semibold))
+                                        .foregroundStyle(.secondary.opacity(0.5))
+                                }
+                                .transition(.opacity)
+                            }
+
+                            // Current readable step (dwell-stabilized so your eyes can comfortably read it)
                             Text(activity.text)
-                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                                .foregroundStyle(.primary.opacity(0.86))
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.primary.opacity(0.92))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                                .layoutPriority(1)
                                 .id(activity.text)
                                 .transition(.opacity)
+
                             if let step = activity.step, step > 0 {
                                 Text("#\(step)")
                                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -171,6 +302,7 @@ public struct FloatingComposerView: View {
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 1)
                                     .background(.primary.opacity(0.07), in: Capsule())
+                                    .fixedSize()
                             }
                         } else if voice.isListening && !voice.liveTranscript.isEmpty {
                             Text("🎙 \(voice.liveTranscript)")
@@ -708,7 +840,8 @@ public struct FloatingComposerView: View {
         case .thinking: return .purple
         case .aiming: return .orange
         case .acting: return .blue
-        case .waiting: return .secondary
+        case .waiting: return .indigo
+        case .reflex: return .mint
         case .steering: return .teal
         }
     }
@@ -749,6 +882,7 @@ public struct SettingsPayload: Sendable {
     public var openRouterRouting: OpenRouterProviderRouting
     public var automaticRouting = true
     public var lookahead = true
+    public var clefReflexEnabled = true
     public var recoveryModel = ""
     public var desktopProtocol: DesktopProtocol = .automatic
     public var openRouterCustomProvider: String
@@ -913,6 +1047,9 @@ public struct SettingsSheetView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Toggle("Plan ahead while applications load", isOn: $payload.lookahead)
+                Toggle("Clef 2 visual reflexes & semantic await (OpenRouter)", isOn: $payload.clefReflexEnabled)
+                Text("Uses cloudflare/clef-2 via OpenRouter (~450 ms, $0.0003/check) for `await \"condition\"` and high-confidence loading/popup/login reflexes.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Speed Tier", selection: $payload.speedTier) {
                     ForEach(SpeedTier.allCases, id: \.self) { tier in
                         Text(tier.displayName).tag(tier)

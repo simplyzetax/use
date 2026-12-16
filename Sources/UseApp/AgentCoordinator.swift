@@ -85,7 +85,22 @@ public final class AgentCoordinator {
     private var conversationEngine: CerebrasEngine?
     private var conversationEngineSignature: String = ""
     private var practice = PracticeRuntime()
+    private let clefClient = ClefDecisionClient()
     public var autoLearnEnabled: Bool = true
+
+    private var effectiveClefApiKey: String {
+        let dedicated = engine.configuration.clefOpenRouterApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dedicated.isEmpty { return dedicated }
+        return engine.configuration.provider == .openRouter
+            ? engine.configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+    }
+
+    private func syncClefRuntime() {
+        runtime.clefClient = clefClient
+        runtime.clefEnabled = engine.configuration.clefReflexEnabled
+        runtime.clefApiKey = effectiveClefApiKey
+    }
 
     private static func engineSignature(_ config: EngineConfiguration) -> String {
         "\(config.provider.rawValue)|\(config.model)|\(config.desktopProtocol.rawValue)|\(config.customInstructions)|\(config.endpointURL.absoluteString)"
@@ -108,6 +123,7 @@ public final class AgentCoordinator {
         self.overlayController = overlayController
         self.composerModel = composerModel
 
+        syncClefRuntime()
         wireCallbacks()
     }
 
@@ -166,7 +182,7 @@ public final class AgentCoordinator {
                 stream.cancel()
             }
             self.composerModel.orbState = .listening
-            self.composerModel.setActivity(.steering, icon: "hand.raised.fill", text: "Paused — listening: \"\(String(partial.prefix(34)))…\"")
+            self.composerModel.setActivity(.steering, icon: "hand.raised.fill", text: "Paused — listening: \"\(String(partial.prefix(34)))…\"", priority: .high)
         }
         voice.onPartialTranscript = { [weak self] text in self?.prepare(text) }
         composerModel.onEndResearch = { [weak self] in self?.research.stop() }
@@ -208,6 +224,9 @@ public final class AgentCoordinator {
     public func prepareOnComposerOpen() {
         warmedAt = ProcessInfo.processInfo.systemUptime
         engine.prewarmConnection()
+        if engine.configuration.clefReflexEnabled && !effectiveClefApiKey.isEmpty {
+            clefClient.prewarm()
+        }
         Task {
             try? await capture.ensureWarmStream()
         }
@@ -215,6 +234,7 @@ public final class AgentCoordinator {
 
     public func updateConfiguration(_ config: EngineConfiguration, showTimingHUD: Bool, autoLearnEnabled: Bool? = nil) {
         engine.configuration = config
+        syncClefRuntime()
         executor.cursorSpeed = config.speedTier.defaultCursorSpeed
         composerModel.speedTier = config.speedTier
         composerModel.showTimingHUD = showTimingHUD
@@ -258,7 +278,7 @@ public final class AgentCoordinator {
             traceRecorder.recordSteering(text)
             composerModel.appendChatMessage(role: .user, text: text)
             composerModel.pushActionLog("Steer: \(text)")
-            composerModel.setActivity(.steering, icon: "arrow.triangle.branch", text: "Adjusting: \(String(text.prefix(44)))")
+            composerModel.setActivity(.steering, icon: "arrow.triangle.branch", text: "Adjusting: \(String(text.prefix(44)))", priority: .high)
             if !activeTurnHasExecutedOSAction, let stream = activeTurnStreamTask {
                 steeringReplanRequested = true
                 stream.cancel()
@@ -294,11 +314,12 @@ public final class AgentCoordinator {
         if composerModel.conversationSubject == nil {
             composerModel.conversationSubject = String(text.prefix(85))
         }
+        composerModel.resetActivityTrail()
         composerModel.isRunning = true
         composerModel.errorBanner = nil
         composerModel.responseText = nil
         composerModel.orbState = .thinking
-        composerModel.setActivity(.observing, icon: "eye", text: "Looking at your screen…", step: 1)
+        composerModel.setActivity(.observing, icon: "eye", text: "Looking at your screen…", step: 1, priority: .low)
         composerModel.pushActionLog("Goal: \(text)")
 
         let previous = runTask
@@ -536,7 +557,7 @@ public final class AgentCoordinator {
                 let revAtCapture = inputMonitor.currentRevision()
                 let targetApp = activeTargetApp()
                 let observeAppName = targetApp?.localizedName ?? "screen"
-                composerModel.setActivity(.observing, icon: "eye", text: turn == 1 ? "Looking at \(observeAppName)…" : "Checking \(observeAppName)…", step: turn)
+                composerModel.setActivity(.observing, icon: "eye", text: turn == 1 ? "Looking at \(observeAppName)…" : "Checking \(observeAppName)…", step: turn, priority: .low)
                 let snapshotter = axSnapshotter
                 let cutoff = inputMonitor.snapshot().pictureRequiredAfter
                 async let frameTask = capture.captureFrame(after: cutoff)
@@ -700,11 +721,11 @@ public final class AgentCoordinator {
                 if switching { composerModel.pushActionLog("Model · " + selected) }
                 if local == nil {
                     if missedClickPoint != nil {
-                        composerModel.setActivity(.aiming, icon: "scope", text: "Zooming in to aim precisely…", step: turn)
+                        composerModel.setActivity(.aiming, icon: "scope", text: "Zooming in to aim precisely…", step: turn, priority: .normal)
                     } else if sawLoop || consecutiveFailures >= 2 {
-                        composerModel.setActivity(.thinking, icon: "sparkles", text: "Rethinking approach in \(axSnap.appName)…", step: turn)
+                        composerModel.setActivity(.thinking, icon: "sparkles", text: "Rethinking approach in \(axSnap.appName)…", step: turn, priority: .normal)
                     } else {
-                        composerModel.setActivity(.thinking, icon: "sparkles", text: effort == .none ? "Deciding next step in \(axSnap.appName)…" : "Planning next step in \(axSnap.appName)…", step: turn)
+                        composerModel.setActivity(.thinking, icon: "sparkles", text: "Planning in \(axSnap.appName)…", step: turn, priority: .low)
                     }
                 }
 
@@ -714,6 +735,7 @@ public final class AgentCoordinator {
                 final class ReasoningTracker: @unchecked Sendable {
                     private let lock = NSLock()
                     private var buffer = ""
+                    private let startedAt = ProcessInfo.processInfo.systemUptime
                     private var lastPublish = -Double.infinity
                     private var lastHeadline = ""
                     func append(_ chunk: String) -> String? {
@@ -721,7 +743,8 @@ public final class AgentCoordinator {
                         defer { lock.unlock() }
                         buffer += chunk
                         let now = ProcessInfo.processInfo.systemUptime
-                        guard now - lastPublish >= 0.22 else { return nil }
+                        // Stay calm: only surface reasoning thoughts if the model thinks > 1.1s, and never flip faster than 1.4s
+                        guard now - startedAt >= 1.1, now - lastPublish >= 1.4 else { return nil }
                         guard let headline = ActivityNarrator.extractThoughtHeadline(from: buffer),
                               headline != lastHeadline else { return nil }
                         lastPublish = now
@@ -757,7 +780,7 @@ public final class AgentCoordinator {
                             if let headline = reasoningTracker.append(chunk) {
                                 Task { @MainActor in
                                     guard activityModel.isRunning, activityModel.orbState == .thinking else { return }
-                                    activityModel.setActivity(.thinking, icon: "sparkles", text: headline, step: turn)
+                                    activityModel.setActivity(.thinking, icon: "sparkles", text: headline, step: turn, priority: .low)
                                 }
                             }
                         }
@@ -986,13 +1009,20 @@ public final class AgentCoordinator {
                         let narrated = ActivityNarrator.describe(action, targetLabel: resolvedLabel, appName: axSnap.appName)
                         if !narrated.isPassiveWait || composerModel.liveActivity == nil {
                             let phase: LiveActivity.Phase
+                            let priority: LiveActivity.Priority
                             switch action {
-                            case .clickText, .inspect: phase = .aiming
-                            case .status: phase = .thinking
-                            case .wait, .sleep, .local(.waitFor): phase = .waiting
-                            default: phase = .acting
+                            case .clickText, .inspect:
+                                phase = .aiming; priority = .normal
+                            case .status:
+                                phase = .thinking; priority = .low
+                            case .local(.waitFor(.semantic, _)):
+                                phase = .reflex; priority = .high
+                            case .wait, .sleep, .local(.waitFor):
+                                phase = .waiting; priority = .normal
+                            default:
+                                phase = .acting; priority = .normal
                             }
-                            composerModel.setActivity(phase, icon: narrated.icon, text: narrated.text, step: turn)
+                            composerModel.setActivity(phase, icon: narrated.icon, text: narrated.text, step: turn, priority: priority)
                         }
                         overlayController.model.agentStatusTag = narrated.text
                         if case let .status(msg) = action {
@@ -1237,6 +1267,63 @@ public final class AgentCoordinator {
                 if didExecuteOSAction && !didExplicitWait && !ranTrial && finishedGoalSummary == nil, let baseline = runtime.baseline {
                     let changed = try await capture.waitForUISettle(since: baseline, maxWaitMs: 260)
                     logActionEvent("frame", phase: "observation", desc: changed ? "Visual change, stable" : "No stable visual change detected")
+
+                    // Clef 2 post-action reflex: runs after navigation or visually-changing clicks (~450ms, $0.0003)
+                    // to wait out loading spinners locally or surface cookie/login/error blockers immediately!
+                    let didNavigate = inputs.contains { action in
+                        switch action {
+                        case .openURL, .openURLInApp, .openApp: return true
+                        default: return false
+                        }
+                    }
+                    let didClick = inputs.contains { action in
+                        switch action {
+                        case .click, .clickText, .local(.press): return true
+                        default: return false
+                        }
+                    }
+                    let clefKey = effectiveClefApiKey
+                    if engine.configuration.clefReflexEnabled, !clefKey.isEmpty, !gameplay, !Task.isCancelled,
+                       (didNavigate || (changed && didClick)),
+                       let lastAct = inputs.last
+                    {
+                        if let postFrame = try? await capture.captureFrame(),
+                           let reflex = try? await clefClient.evaluatePostActionReflex(
+                               goal: activeGoal,
+                               lastAction: lastAct.shortDescription,
+                               jpegData: postFrame.jpegData,
+                               appName: activeTargetApp()?.localizedName ?? axSnap.appName,
+                               windowTitle: axSnap.windowTitle,
+                               apiKey: clefKey
+                           )
+                        {
+                            let pct = Int(reflex.blockerConfidence * 100)
+                            let ms = Int(reflex.latencyMs)
+                            switch reflex.blocker {
+                            case .stillLoading where reflex.blockerConfidence >= 0.78:
+                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Page still loading — waiting…", step: turn, priority: .high)
+                                _ = try? await capture.waitForUISettle(since: capture.baseline(), maxWaitMs: 1800, firstChange: false)
+                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: still loading (\(pct)%, \(ms)ms) — waited for settle")
+                            case .cookieOrPopup where reflex.blockerConfidence >= 0.78:
+                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Popup / cookie banner detected", step: turn, priority: .high)
+                                let note = "[Clef 2 Reflex] Cookie banner or modal popup detected (\(pct)%). Dismiss or accept it before interacting behind it."
+                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
+                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: cookie/popup (\(pct)%, \(ms)ms)")
+                            case .loginOrCaptcha where reflex.blockerConfidence >= 0.80:
+                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Login or verification required", step: turn, priority: .high)
+                                let note = "[Clef 2 Reflex] Login wall, 2FA, or CAPTCHA detected (\(pct)%). Ask the user to sign in instead of guessing."
+                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
+                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: login/captcha (\(pct)%, \(ms)ms)")
+                            case .errorDialog where reflex.blockerConfidence >= 0.80:
+                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Error dialog detected", step: turn, priority: .high)
+                                let note = "[Clef 2 Reflex] Error dialog or failure alert visible (\(pct)%). Read and address it before retrying."
+                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
+                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: error dialog (\(pct)%, \(ms)ms)")
+                            default:
+                                break
+                            }
+                        }
+                    }
                 }
                 engine.completeToolTurn(events: turnActionEvents, note: pendingNackNote)
                 let wallMs = (ProcessInfo.processInfo.systemUptime - turnStart) * 1000

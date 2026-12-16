@@ -7,6 +7,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import ImageIO
+import OverlayUI
 import UniformTypeIdentifiers
 import VoiceCore
 import XCTest
@@ -396,5 +397,76 @@ final class ConversationTests: XCTestCase {
         // Offline mode disables cloud STT
         let offlineConfig = VoiceTranscriptionConfig(mode: .appleOnDevice, openRouterApiKey: "sk-or-test")
         XCTAssertFalse(offlineConfig.usesCloudSTT)
+    }
+
+    func testClefDecisionRequestParsingAndSemanticAwaitDSL() throws {
+        // 1. Semantic await DSL parsing (quoted and explicit `semantic`)
+        XCTAssertEqual(LocalCommand.parse("await", "\"Thread finished working\""), .waitFor(.semantic, "Thread finished working"))
+        XCTAssertEqual(LocalCommand.parse("await", "semantic \"Search results loaded\""), .waitFor(.semantic, "Search results loaded"))
+        XCTAssertEqual(LocalCommand.parse("await", "unknown_token"), .invalid)
+        XCTAssertEqual(LocalCommand.parse("await", "\"\""), .invalid)
+
+        let summary = ActivityNarrator.describe(.local(.waitFor(.semantic, "Thread finished working")))
+        XCTAssertEqual(summary.text, "Waiting: Thread finished working")
+        XCTAssertFalse(summary.isPassiveWait)
+
+        // 2. OpenRouter /api/v1/decisions request schema
+        let fakeJpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let req = try ClefDecisionClient.buildRequest(
+            stateText: "Test screenshot",
+            images: [fakeJpeg],
+            questions: [
+                "ready": .noul(instructions: "Is it ready?"),
+                "state": .choice(instructions: "State?", criteria: ["clear": "Ready", "loading": "Spinner"]),
+            ],
+            apiKey: "sk-or-clef"
+        )
+        XCTAssertEqual(req.url?.absoluteString, "https://openrouter.ai/api/v1/decisions")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-or-clef")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "cloudflare/clef-2")
+        let state = try XCTUnwrap(body["state"] as? [[String: Any]])
+        XCTAssertEqual(state.count, 2)
+        let questions = try XCTUnwrap(body["questions"] as? [String: [String: Any]])
+        XCTAssertEqual(questions["ready"]?["type"] as? String, "noul")
+        XCTAssertEqual(questions["state"]?["type"] as? String, "choice")
+        XCTAssertNotNil(questions["state"]?["criteria"])
+
+        // 3. Response parsing matches live OpenRouter Clef 2 format
+        let sampleJSON = """
+        {"model":"cloudflare/clef-2-20261211","answers":{"condition_met":{"type":"noul","noul":0.89},"blocker":{"type":"choice","choice":"cookie_or_popup","probabilities":{"clear":0.06,"cookie_or_popup":0.91},"confidence":0.84}},"usage":{"input_tokens":1163,"output_tokens":0,"cost":0.00027912}}
+        """
+        let parsed = try ClefDecisionClient.parseResponse(data: Data(sampleJSON.utf8), latencyMs: 420)
+        XCTAssertEqual(parsed.nouls["condition_met"]?.probability ?? 0, 0.89, accuracy: 0.001)
+        XCTAssertEqual(parsed.choices["blocker"]?.choice, "cookie_or_popup")
+        XCTAssertEqual(parsed.choices["blocker"]?.confidence ?? 0, 0.84, accuracy: 0.001)
+        XCTAssertEqual(parsed.costUSD ?? 0, 0.00027912, accuracy: 0.000001)
+    }
+
+    @MainActor
+    func testCalmActivityBarPreventsFlickerAndKeepsPreviousBreadcrumb() {
+        let model = ComposerViewModel()
+        model.setActivity(.observing, icon: "eye", text: "Looking at Safari…", step: 1, priority: .low)
+        XCTAssertEqual(model.liveActivity?.text, "Looking at Safari…")
+        XCTAssertNil(model.previousActivity)
+
+        // High-priority real action shows immediately (since observing is low-priority boilerplate, no junk breadcrumb)
+        model.setActivity(.acting, icon: "cursorarrow.click", text: "Clicking \"Search\"", step: 1, priority: .high)
+        XCTAssertEqual(model.liveActivity?.text, "Clicking \"Search\"")
+        XCTAssertNil(model.previousActivity)
+
+        // Immediate low-priority "Checking Safari…" boilerplate MUST NOT overwrite the readable real action!
+        model.setActivity(.observing, icon: "eye", text: "Checking Safari…", step: 2, priority: .low)
+        XCTAssertEqual(model.liveActivity?.text, "Clicking \"Search\"")
+        XCTAssertEqual(model.liveActivity?.step, 2)
+
+        // High-priority reflex glides the completed real action into `previousActivity` breadcrumb!
+        model.setActivity(.reflex, icon: "bolt.fill", text: "Popup / cookie banner detected", step: 2, priority: .high)
+        XCTAssertEqual(model.liveActivity?.text, "Popup / cookie banner detected")
+        XCTAssertEqual(model.previousActivity, "Clicking \"Search\"")
+
+        model.resetActivityTrail()
+        XCTAssertNil(model.liveActivity)
+        XCTAssertNil(model.previousActivity)
     }
 }

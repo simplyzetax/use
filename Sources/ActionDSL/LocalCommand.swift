@@ -10,13 +10,18 @@ public enum LocalCommand: Equatable, Sendable {
     case ifExists(String), otherwise, endIf
     case invalid, invalidTiming
 
-    public enum Condition: String, Sendable { case element, focused, window, changed, settled, app }
+    public enum Condition: String, Sendable { case element, focused, window, changed, settled, app, semantic }
 
     public static func parse(_ verb: String, _ arguments: String) -> Self? {
         let args = arguments.trimmingCharacters(in: .whitespaces)
         let query = args.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
         switch verb {
         case "await":
+            // Quoted semantic condition: `await "The upload finished"`
+            if args.hasPrefix("\""), args.hasSuffix("\""), args.count >= 3 {
+                let inner = String(args.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                return inner.isEmpty ? .invalid : .waitFor(.semantic, inner)
+            }
             let parts = args.split(separator: " ", maxSplits: 1)
             guard let name = parts.first, let kind = Condition(rawValue: name.lowercased()) else { return .invalid }
             let target = parts.dropFirst().first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: " \"")) } ?? ""

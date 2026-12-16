@@ -2,6 +2,7 @@ import AccessibilityCore
 import ActionDSL
 import AppKit
 import CaptureCore
+import CerebrasEngine
 import OverlayUI
 import InputCore
 
@@ -21,6 +22,9 @@ final class DesktopRuntime {
     var failure: String?
     var verifiedSelector: String?
     var expectedControl: UIElementNode?
+    var clefClient: ClefDecisionClient?
+    var clefApiKey: String = ""
+    var clefEnabled: Bool = false
 
     init(graph: AXSnapshotter, overlay: ScreenOverlayController) {
         self.graph = graph
@@ -41,6 +45,10 @@ final class DesktopRuntime {
         func fail(_ message: String) { failure = message; detail = message }
         switch command {
         case let .waitFor(kind, target):
+            if kind == .semantic {
+                await runSemanticAwait(condition: target, capture: capture, stale: stale, fail: fail)
+                return
+            }
             if kind == .changed || kind == .settled {
                 let budget = kind == .settled ? 700 : 2000
                 let success = try await capture.waitForUISettle(since: baseline ?? capture.baseline(),
@@ -100,6 +108,71 @@ final class DesktopRuntime {
         case .invalidTiming: fail(command.description)
         default: fail("Invalid control flow. Re-plan.")
         }
+    }
+
+    private func runSemanticAwait(
+        condition: String,
+        capture: ScreenCaptureManager,
+        stale: @escaping @Sendable () -> Bool,
+        fail: (String) -> Void
+    ) async {
+        let key = clefApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clefEnabled, let clef = clefClient, !key.isEmpty else {
+            let changed = (try? await capture.waitForUISettle(since: baseline ?? capture.baseline(), maxWaitMs: 2200, firstChange: true)) ?? false
+            detail = changed
+                ? "Visual change settled (Clef 2 disabled — verify \"\(condition)\" in next frame)"
+                : "No visual change detected (Clef 2 disabled — inspect screen)"
+            return
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(24))
+        var checks = 0
+        let maxChecks = 6
+        var lastProb = 0.0
+
+        while ContinuousClock.now < deadline && checks < maxChecks {
+            if Task.isCancelled { return }
+            if stale() {
+                fail("Interrupted by user while waiting for \"\(condition)\".")
+                return
+            }
+            checks += 1
+            do {
+                let frame = try await capture.captureFrame()
+                let front = NSWorkspace.shared.frontmostApplication
+                let appName = (front?.processIdentifier != getpid() ? front?.localizedName : nil) ?? "Desktop"
+                let outcome = try await clef.evaluateSemanticAwait(
+                    condition: condition,
+                    jpegData: frame.jpegData,
+                    appName: appName,
+                    windowTitle: nil,
+                    apiKey: key
+                )
+                lastProb = outcome.probability
+                if outcome.conditionMet {
+                    detail = "Clef 2 verified \"\(condition)\" (\(Int(outcome.probability * 100))%, \(Int(outcome.latencyMs))ms)"
+                    return
+                }
+                if outcome.blocker == .loginOrCaptcha && outcome.blockerConfidence >= 0.80 {
+                    fail("Clef 2 reflex: login/2FA/CAPTCHA detected (\(Int(outcome.blockerConfidence * 100))%) while waiting for \"\(condition)\". Ask the user.")
+                    return
+                }
+                if outcome.blocker == .errorDialog && outcome.blockerConfidence >= 0.80 {
+                    fail("Clef 2 reflex: error dialog visible (\(Int(outcome.blockerConfidence * 100))%) while waiting for \"\(condition)\". Inspect screen.")
+                    return
+                }
+            } catch {
+                // Network hiccup: fall back gracefully so the main model can inspect next turn
+                detail = "Clef 2 check unavailable (\(error.localizedDescription)); inspect screen."
+                return
+            }
+
+            if checks < maxChecks && ContinuousClock.now < deadline {
+                // Gate next Clef 2 call behind local pixel change (or gentle 2.6s heartbeat for subtle progress text)
+                let _ = try? await capture.waitForUISettle(since: capture.baseline(), maxWaitMs: 2600, firstChange: true)
+            }
+        }
+        fail("Still waiting for \"\(condition)\" (last confidence \(Int(lastProb * 100))%). Re-inspect.")
     }
 
     func attach(_ node: UIElementNode, pid: pid_t, text: String) -> Bool {

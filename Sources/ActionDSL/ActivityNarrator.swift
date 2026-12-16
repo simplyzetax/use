@@ -98,6 +98,8 @@ public enum ActivityNarrator {
                 return Summary(icon: "cursorarrow.click", text: "Selecting \"\(clip(target, max: 34))\"")
             case let .appMenu(title):
                 return Summary(icon: "menubar.rectangle", text: "Opening menu \"\(clip(title, max: 34))\"")
+            case let .waitFor(.semantic, condition):
+                return Summary(icon: "bolt.circle", text: "Waiting: \(clip(condition, max: 36))", isPassiveWait: false)
             case let .waitFor(.app, name):
                 return Summary(icon: "clock", text: "Waiting for \(clip(name, max: 26))…", isPassiveWait: true)
             case let .waitFor(.window, title):

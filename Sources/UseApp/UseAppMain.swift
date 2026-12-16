@@ -459,6 +459,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         let routing = loadConfiguration()
         payload.automaticRouting = routing.automaticRouting
         payload.lookahead = routing.lookahead
+        payload.clefReflexEnabled = routing.clefReflexEnabled
         payload.recoveryModel = routing.recoveryModel
         payload.desktopProtocol = routing.desktopProtocol
         let voiceCfg = loadVoiceConfiguration()
@@ -481,6 +482,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
                 self.defaults.set(newPayload.openRouterCustomProvider, forKey: "use.openRouterCustomProvider")
                 self.defaults.set(newPayload.automaticRouting, forKey: "use.automaticRouting")
                 self.defaults.set(newPayload.lookahead, forKey: "use.lookahead")
+                self.defaults.set(newPayload.clefReflexEnabled, forKey: "use.clefReflexEnabled")
                 self.defaults.set(newPayload.recoveryModel, forKey: "use.recoveryModel")
                 self.defaults.set(newPayload.desktopProtocol.rawValue, forKey: "use.desktopProtocol")
                 self.defaults.set(newPayload.speedTier.rawValue, forKey: "use.speedTier")
@@ -599,6 +601,9 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         )
         result.automaticRouting = defaults.object(forKey: "use.automaticRouting") as? Bool ?? true
         result.lookahead = defaults.object(forKey: "use.lookahead") as? Bool ?? true
+        result.clefReflexEnabled = defaults.object(forKey: "use.clefReflexEnabled") as? Bool ?? true
+        let savedOR = defaults.string(forKey: "use.openRouterApiKey") ?? ""
+        result.clefOpenRouterApiKey = savedOR.isEmpty ? (env["OPENROUTER_API_KEY"] ?? "") : savedOR
         result.recoveryModel = defaults.string(forKey: "use.recoveryModel") ?? result.recoveryModel
         result.desktopProtocol = defaults.string(forKey: "use.desktopProtocol").flatMap(DesktopProtocol.init(rawValue:)) ?? .automatic
         return result
