@@ -157,6 +157,10 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         )
     }
 
+    public var isListening: Bool {
+        lock.withLock { isMonitoringActive && eventTap != nil }
+    }
+
     public func currentRevision() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
@@ -172,7 +176,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     /// Wait until all physical input quiet periods have elapsed.
     public func waitUntilQuiet() async {
-        while true {
+        while !Task.isCancelled {
             let now = ProcessInfo.processInfo.systemUptime
             let remaining = lock.withLock { resumeAfter - now }
             if remaining <= 0 { return }

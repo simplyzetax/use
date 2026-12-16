@@ -212,7 +212,9 @@ public final class VoiceController: ObservableObject {
 
     private func scheduleEndpointFlush() {
         endpointTimer?.invalidate()
-        endpointTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: false) { [weak self] _ in
+        let complete = liveTranscript.last.map { ".!?".contains($0) } ?? false
+        let interval = complete ? 0.32 : 0.70
+        endpointTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.flushCurrentUtterance()
             }

@@ -137,6 +137,12 @@ echo "==> Signing $APP_DIR with persistent identity: $IDENTITY"
 codesign --force --deep --sign "$IDENTITY" "$APP_DIR"
 codesign -dr - "$APP_DIR" 2>&1 || true
 
+codesign --verify --deep --strict "$APP_DIR"
+if [[ "${1:-}" == "--package-only" ]]; then
+    echo "==> Signed package ready at $APP_DIR"
+    exit 0
+fi
+
 echo "==> Installing to $INSTALL_DIR..."
 pkill -x Use 2>/dev/null || true
 sleep 0.3

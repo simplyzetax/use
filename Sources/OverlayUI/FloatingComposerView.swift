@@ -19,6 +19,17 @@ public final class ComposerViewModel: ObservableObject {
     @Published public var drawingCount: Int = 0
     @Published public var errorBanner: String?
 
+    @Published public var researchRunning = false
+    @Published public var researchImage: NSImage?
+    @Published public var researchText: String?
+    @Published public var researchLinks: [URL] = []
+    public var onEndResearch: (() -> Void)?
+    @Published public var suggestion: LearnedSkill?
+    public var onRunSkill: ((LearnedSkill) -> Void)?
+    public var onColumn: ((String) -> Void)?
+    public var onAutofill: (() -> Void)?
+    public var onSkills: (() -> Void)?
+    public var onDraft: ((String) -> Void)?
     public var onSubmitPrompt: ((String) -> Void)?
     public var onStop: (() -> Void)?
     public var onToggleVoice: (() -> Void)?
@@ -70,6 +81,7 @@ public struct FloatingComposerView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, weight: .medium, design: .rounded))
                     .focused($isInputFocused)
+                    .onChange(of: viewModel.inputText) { _, value in viewModel.onDraft?(value) }
                     .onSubmit {
                         submit()
                     }
@@ -146,6 +158,17 @@ public struct FloatingComposerView: View {
                     .disabled(viewModel.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
 
+                if !viewModel.isRunning {
+                    Menu {
+                        Button("Autofill on screen…") { viewModel.onColumn?("") }
+                        Button("Autofill files…") { viewModel.onAutofill?() }
+                        Button("Learned skills…") { viewModel.onSkills?() }
+                        Button("Background research") { viewModel.inputText = "/web " }
+                    } label: { Image(systemName: "square.stack.3d.up") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("Autofill, skills and background research")
+                }
+
                 // Settings Button
                 Button {
                     viewModel.onOpenSettings?()
@@ -186,6 +209,42 @@ public struct FloatingComposerView: View {
                     )
             )
             .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
+
+            if let skill = viewModel.suggestion, !viewModel.isRunning {
+                HStack {
+                    Image(systemName: "bolt.fill").foregroundStyle(.teal)
+                    Text(skill.steps.map(\.display).joined(separator: " → ")).lineLimit(2).font(.caption)
+                    Spacer()
+                    Button("Review & run") { viewModel.onRunSkill?(skill) }
+                }.padding(10).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            if viewModel.inputText.hasPrefix("/web") {
+                Text("Public web · DuckDuckGo or direct HTTPS links · page text goes to your model")
+                    .font(.caption).padding(6).background(.regularMaterial, in: Capsule())
+            }
+            if let text = viewModel.researchText {
+                HStack(alignment: .top, spacing: 10) {
+                    if let image = viewModel.researchImage {
+                        Image(nsImage: image).resizable().scaledToFit().frame(width: 84)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Background research", systemImage: "globe").font(.caption.bold()).foregroundStyle(.teal)
+                        ScrollView {
+                            Text(verbatim: text).textSelection(.enabled).font(.callout)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(height: viewModel.researchRunning ? 35 : 100)
+                        HStack {
+                            ForEach(Array(viewModel.researchLinks.enumerated()), id: \.offset) { i, url in
+                                Link("[\(i+1)] \(url.host ?? "Source")", destination: url).lineLimit(1).font(.caption)
+                            }
+                        }
+                    }
+                    Button(viewModel.researchRunning ? "Stop" : "Close") { viewModel.onEndResearch?() }
+                        .buttonStyle(.borderless)
+                }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
 
             // Error Banner (if any)
             if let err = viewModel.errorBanner ?? voice.lastError {
@@ -275,7 +334,7 @@ public struct FloatingComposerView: View {
                                 }
                             )
                     }
-                    .frame(height: min(max(measuredResponseHeight, 22), 220))
+                    .frame(height: min(max(measuredResponseHeight, 22), viewModel.researchText == nil ? 220 : 95))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)

@@ -35,12 +35,14 @@ public enum InputExecutionError: Error, LocalizedError {
     case interruptedByUser
     case invalidKey(String)
     case eventCreationFailed
+    case missingWindow
 
     public var errorDescription: String? {
         switch self {
         case .accessibilityDenied: return "Accessibility permission is required to control mouse and keyboard."
         case .interruptedByUser: return "Interrupted by physical user input."
         case let .invalidKey(k): return "Unknown key: \(k)"
+        case .missingWindow: return "Cannot identify a window behind Use. No input sent."
         case .eventCreationFailed: return "macOS could not create the requested CGEvent."
         }
     }
@@ -60,8 +62,12 @@ public final class DesktopExecutor: @unchecked Sendable {
 
     private let eventSource = TaggedEventSource()
     private let lock = NSLock()
+    @MainActor public weak var composerPanel: NSPanel?
     private var heldMouseButton: MouseButton?
+    private var heldDestination: ComposerDestination?
+    private var directedRelease: CGEvent?
     private var heldKeys: Set<CGKeyCode> = []
+    private var keyOwners: [CGKeyCode: pid_t] = [:]
     private var heldModifiers: CGEventFlags = []
     private var lastClickLocation: CGPoint?
     private var lastClickTime: Double = 0
@@ -84,6 +90,7 @@ public final class DesktopExecutor: @unchecked Sendable {
 
     // MARK: - Pointer Motion (Fitts Logarithmic / Instant)
 
+    @MainActor
     public func move(
         to target: CGPoint,
         explicitSpeed: Double? = nil,
@@ -121,6 +128,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
     }
 
+    @MainActor
     public func click(
         button: MouseButton = .left,
         count: Int = 1,
@@ -134,7 +142,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
         if isCancelled() { throw InputExecutionError.interruptedByUser }
         let loc = point ?? currentPointerLocation()
-        CGWarpMouseCursorPosition(loc)
+        let destination = try ComposerDestination.behind(composerPanel, at: loc)
+        if destination == nil { CGWarpMouseCursorPosition(loc) }
 
         let (downType, upType, cgBtn) = mouseEventTypes(for: button)
         let now = ProcessInfo.processInfo.systemUptime
@@ -161,10 +170,17 @@ public final class DesktopExecutor: @unchecked Sendable {
                 up.flags = mods
             }
 
-            down.post(tap: .cghidEventTap)
+            if clickIndex > 0, try ComposerDestination.behind(composerPanel, at: loc) != destination {
+                throw InputExecutionError.missingWindow
+            }
+            // Prepare both halves before dispatch. Never retarget mouse-up, even on Stop.
+            let press = try destination?.directed(down, at: loc) ?? down
+            let release = try destination?.directed(up, at: loc) ?? up
+            if Task.isCancelled || isCancelled() { throw InputExecutionError.interruptedByUser }
+            post(press, to: destination)
             onClickRipple?(loc, button)
             try? await Task.sleep(nanoseconds: 24_000_000)
-            up.post(tap: .cghidEventTap)
+            post(release, to: destination)
             if clickIndex + 1 < count {
                 try? await Task.sleep(nanoseconds: 40_000_000)
             }
@@ -177,22 +193,31 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
     }
 
-    public func holdMouse(button: MouseButton = .left, at point: CGPoint? = nil) async throws {
+    @MainActor
+    public func holdMouse(button: MouseButton = .left, at point: CGPoint? = nil, isCancelled: @Sendable () -> Bool = { false }) async throws {
         if let point {
-            try await move(to: point)
+            try await move(to: point, isCancelled: isCancelled)
         }
         let loc = point ?? currentPointerLocation()
+        let destination = try ComposerDestination.behind(composerPanel, at: loc)
         let (downType, _, cgBtn) = mouseEventTypes(for: button)
         guard let down = CGEvent(mouseEventSource: eventSource.source, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgBtn) else {
             throw InputExecutionError.eventCreationFailed
         }
         eventSource.stamp(down)
-        down.post(tap: .cghidEventTap)
-        lock.withLock {
+        let press = try destination?.directed(down, at: loc) ?? down
+        let release = try directedUp(for: button, at: loc, to: destination)
+        try lock.withLock {
+            if Task.isCancelled || isCancelled() { throw InputExecutionError.interruptedByUser }
+            guard heldMouseButton == nil else { throw InputExecutionError.eventCreationFailed }
+            heldDestination = destination
+            directedRelease = release
+            post(press, to: destination)
             heldMouseButton = button
         }
     }
 
+    @MainActor
     public func drag(
         from start: CGPoint?,
         to end: CGPoint,
@@ -203,7 +228,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if let start {
             try await move(to: start, isCancelled: isCancelled)
         }
-        try await holdMouse(button: button)
+        try await holdMouse(button: button, isCancelled: isCancelled)
         // Ensure smooth drag interpolation even in fast mode (macOS apps drop drags that teleport in 1 event)
         let dragSpeed = speed ?? (cursorSpeed == .fast ? 2600.0 : nil)
         do {
@@ -215,6 +240,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         releaseMouseButton()
     }
 
+    @MainActor
     public func scroll(dy: Int, dx: Int = 0, at point: CGPoint? = nil, isCancelled: @Sendable () -> Bool = { false }) async throws {
         if let point {
             try await move(to: point, isCancelled: isCancelled)
@@ -229,7 +255,11 @@ public final class DesktopExecutor: @unchecked Sendable {
             wheel3: 0
         ) else { throw InputExecutionError.eventCreationFailed }
         eventSource.stamp(ev)
-        ev.post(tap: .cghidEventTap)
+        let loc = point ?? currentPointerLocation()
+        let destination = try ComposerDestination.behind(composerPanel, at: loc)
+        let scroll = try destination?.directed(ev, at: loc) ?? ev
+        if Task.isCancelled || isCancelled() { throw InputExecutionError.interruptedByUser }
+        post(scroll, to: destination)
     }
 
     // MARK: - Layout-Independent Unicode Typing (Terminal/Electron-Safe Pacing)
@@ -365,21 +395,37 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
     }
 
-    public func holdKey(_ key: String) throws {
+    public func holdKey(_ key: String, owner: pid_t? = nil, isCancelled: () -> Bool = { false }) throws {
         let lower = key.lowercased()
-        if let flag = modifierFlag(for: lower) {
-            lock.lock()
-            heldModifiers.insert(flag)
-            lock.unlock()
-        }
         guard let code = KeyCodeMap.keyCode(for: lower),
               let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: true)
         else { throw InputExecutionError.invalidKey(key) }
         eventSource.stamp(down)
-        down.post(tap: .cghidEventTap)
-        lock.lock()
-        heldKeys.insert(code)
-        lock.unlock()
+        try lock.withLock {
+            if Task.isCancelled || isCancelled() { throw InputExecutionError.interruptedByUser }
+            guard heldKeys.insert(code).inserted else { return }
+            if let flag = modifierFlag(for: lower) { heldModifiers.insert(flag) }
+            if let owner {
+                keyOwners[code] = owner
+                down.flags = []
+                down.postToPid(owner)
+            } else { down.post(tap: .cghidEventTap) }
+        }
+    }
+
+    public func releaseKey(_ key: String) throws {
+        guard let code = KeyCodeMap.keyCode(for: key),
+              let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: false)
+        else { throw InputExecutionError.invalidKey(key) }
+        eventSource.stamp(up)
+        lock.withLock {
+            guard heldKeys.remove(code) != nil else { return }
+            if let flag = modifierFlag(for: key) { heldModifiers.remove(flag) }
+            if let owner = keyOwners.removeValue(forKey: code) {
+                up.flags = []
+                up.postToPid(owner)
+            } else { up.post(tap: .cghidEventTap) }
+        }
     }
 
     public func performSymbolicHotKey(_ hotkey: SymbolicHotKey, isCancelled: @Sendable () -> Bool = { false }) async throws {
@@ -416,6 +462,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         releaseMouseButton()
         lock.lock()
         let keysToRelease = heldKeys
+        let owners = keyOwners
+        keyOwners.removeAll()
         heldKeys.removeAll()
         heldModifiers = []
         lock.unlock()
@@ -423,18 +471,41 @@ public final class DesktopExecutor: @unchecked Sendable {
         for code in keysToRelease {
             if let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: false) {
                 eventSource.stamp(up)
-                up.post(tap: .cghidEventTap)
+                if let owner = owners[code] {
+                    up.flags = []
+                    up.postToPid(owner)
+                } else { up.post(tap: .cghidEventTap) }
             }
         }
+    }
+
+    private func post(_ event: CGEvent, to destination: ComposerDestination?) {
+        if let destination { event.postToPid(destination.pid) }
+        else { event.post(tap: .cghidEventTap) }
+    }
+
+    @MainActor
+    private func directedUp(for button: MouseButton, at point: CGPoint, to destination: ComposerDestination?) throws -> CGEvent? {
+        guard let destination else { return nil }
+        let (_, type, cgButton) = mouseEventTypes(for: button)
+        guard let up = CGEvent(mouseEventSource: eventSource.source, mouseType: type, mouseCursorPosition: point, mouseButton: cgButton)
+        else { throw InputExecutionError.eventCreationFailed }
+        eventSource.stamp(up)
+        return try destination.directed(up, at: point)
     }
 
     private func releaseMouseButton() {
         lock.lock()
         let btn = heldMouseButton
+        let destination = heldDestination
+        let release = directedRelease
+        heldDestination = nil
+        directedRelease = nil
         heldMouseButton = nil
         lock.unlock()
 
         guard let btn else { return }
+        if let release { post(release, to: destination); return }
         let loc = currentPointerLocation()
         let (_, upType, cgBtn) = mouseEventTypes(for: btn)
         if let up = CGEvent(mouseEventSource: eventSource.source, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgBtn) {
@@ -443,6 +514,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func postMouseMove(to point: CGPoint, dragging: MouseButton?) throws {
         let evType: CGEventType
         let cgBtn: CGMouseButton
@@ -460,7 +532,16 @@ public final class DesktopExecutor: @unchecked Sendable {
             throw InputExecutionError.eventCreationFailed
         }
         eventSource.stamp(ev)
-        ev.post(tap: .cghidEventTap)
+        if let dragging {
+            try lock.withLock {
+                guard heldMouseButton == dragging else { throw InputExecutionError.interruptedByUser }
+                if let destination = heldDestination {
+                    let move = try destination.directed(ev, at: point)
+                    directedRelease = try directedUp(for: dragging, at: point, to: destination)
+                    post(move, to: destination)
+                } else { ev.post(tap: .cghidEventTap) }
+            }
+        } else { ev.post(tap: .cghidEventTap) }
     }
 
     private func mouseEventTypes(for button: MouseButton) -> (CGEventType, CGEventType, CGMouseButton) {

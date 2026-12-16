@@ -9,6 +9,7 @@ import ImageIO
 import Metal
 @preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
+import Vision
 
 public struct CapturedFrame: Sendable {
     public let jpegData: Data
@@ -136,6 +137,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     /// Starts (or switches) the warm ScreenCaptureKit stream on the target display.
     public func ensureWarmStream(for targetDisplayID: CGDirectDisplayID? = nil) async throws {
+        if let targetDisplayID, lock.withLock({ activeStream != nil && activeDisplayID == targetDisplayID }) { return }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else { throw CaptureError.noDisplaysAvailable }
 
@@ -169,12 +171,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        try await stream.startCapture()
-
         lock.withLock {
             activeStream = stream
             activeDisplayID = scDisplay.displayID
             latestPixelBuffer = nil
+        }
+        do { try await stream.startCapture() } catch {
+            lock.withLock { if activeStream === stream { activeStream = nil; activeDisplayID = nil } }
+            throw error
         }
     }
 
@@ -198,6 +202,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
+        guard activeStream === stream else { lock.unlock(); return }
         latestPixelBuffer = pb
         latestSampleTime = now
         lock.unlock()
@@ -205,39 +210,70 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.lock()
-        activeStream = nil
-        activeDisplayID = nil
+        if activeStream === stream { activeStream = nil; activeDisplayID = nil; latestPixelBuffer = nil }
         lock.unlock()
     }
 
     // MARK: - Wait for UI Settle (GPU Tile-Diff)
 
-    /// Waits briefly after an action until screen pixels either change & stabilize or timeout expires.
-    public func waitForUISettle(minWaitMs: Int = 70, maxWaitMs: Int = 350, stableThreshold: Double = 0.004) async {
-        let start = ProcessInfo.processInfo.systemUptime
-        try? await Task.sleep(nanoseconds: UInt64(minWaitMs) * 1_000_000)
+    public struct Baseline: Sendable {
+        fileprivate let time: Double
+        fileprivate let grid: [UInt8]?
+    }
 
-        var prevGrid = currentBufferLumaGrid()
-        var sawChange = false
-        while (ProcessInfo.processInfo.systemUptime - start) * 1000 < Double(maxWaitMs) {
-            try? await Task.sleep(nanoseconds: 45_000_000)
-            let nextGrid = currentBufferLumaGrid()
-            if let a = prevGrid, let b = nextGrid {
-                let diff = gridDiff(a, b)
-                if diff > stableThreshold {
-                    sawChange = true
-                } else if sawChange {
-                    // Screen changed and has now stabilized!
-                    return
+    public var sampleTime: Double { lock.withLock { latestSampleTime } }
+
+    /// Local feedback only. Never encode or upload intermediate frames.
+    public func visibleLabels(in window: CGRect) -> [String] {
+        let (buffer, display) = lock.withLock { (latestPixelBuffer, activeDisplayID) }
+        guard let buffer, let display else { return [] }
+        let bounds = CGDisplayBounds(display)
+        let crop = bounds.intersection(window)
+        guard !crop.isNull, !crop.isEmpty else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.usesLanguageCorrection = false
+        request.recognitionLevel = .accurate
+        request.regionOfInterest = CGRect(x: (crop.minX - bounds.minX) / bounds.width,
+                                         y: (bounds.maxY - crop.maxY) / bounds.height,
+                                         width: crop.width / bounds.width, height: crop.height / bounds.height)
+        do {
+            try VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])
+            return request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        } catch { return [] }
+    }
+
+    public func baseline() -> Baseline {
+        Baseline(time: lock.withLock { latestSampleTime }, grid: currentBufferLumaGrid())
+    }
+
+    /// Compare to a pre-action sample. An idle SCStream may stop emitting
+    /// frames entirely, so quiet time is measured independently of sample count.
+    @discardableResult
+    public func waitForUISettle(since before: Baseline, maxWaitMs: Int, firstChange: Bool = false) async throws -> Bool {
+        let end = ProcessInfo.processInfo.systemUptime + Double(min(5000, max(0, maxWaitMs))) / 1000
+        var sample = before.time
+        var previous = before.grid
+        var changed: Double?
+        while ProcessInfo.processInfo.systemUptime < end {
+            try Task.checkCancellation()
+            let next = lock.withLock { latestSampleTime }
+            if next > sample, let grid = currentBufferLumaGrid() {
+                sample = next
+                if let previous, gridDiff(previous, grid) > 0.003 {
+                    if firstChange { return true }
+                    changed = next
                 }
+                previous = grid
             }
-            prevGrid = nextGrid
+            if let changed, ProcessInfo.processInfo.systemUptime - changed >= 0.115 { return true }
+            try await Task.sleep(for: .milliseconds(20))
         }
+        return false
     }
 
     // MARK: - Capture Frame (Sub-15 ms hot path)
 
-    public func captureFrame() async throws -> CapturedFrame {
+    public func captureFrame(after minimumTime: Double = 0) async throws -> CapturedFrame {
         let t0 = ProcessInfo.processInfo.systemUptime
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else { throw CaptureError.noDisplaysAvailable }
@@ -251,10 +287,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
         // Wait up to 180ms for first warm buffer if stream just started
         var buffer: CVPixelBuffer?
+        var sampleTime: Double?
         for _ in 0..<18 {
-            buffer = lock.withLock { latestPixelBuffer }
+            (buffer, sampleTime) = lock.withLock {
+                latestSampleTime >= minimumTime ? (latestPixelBuffer, latestSampleTime) : (nil, nil)
+            }
             if buffer != nil { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         let mainCGImage: CGImage
@@ -335,7 +374,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             pictureSize: transform.pictureSize,
             transform: transform,
             capturedAt: Date(),
-            monotonicSeconds: tCaptured,
+            monotonicSeconds: sampleTime ?? tCaptured,
             captureMs: (tCaptured - t0) * 1000.0,
             encodeMs: (tEncoded - tCaptured) * 1000.0,
             tileDiffScore: diffScore,

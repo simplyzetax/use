@@ -16,6 +16,12 @@ struct UseCLI {
         }
 
         switch cmd {
+        case "benchmark":
+            let root = args.dropFirst().first.map { URL(fileURLWithPath: $0) } ??
+                URL.applicationSupportDirectory.appendingPathComponent("Use/Traces")
+            do { try TraceBenchmark.report(root) }
+            catch { fputs("Trace benchmark failed: \(error.localizedDescription)\n", stderr); exit(1) }
+
         case "inspect":
             let ax = AXSnapshotter()
             let snap = ax.captureFrontmostSnapshot()
@@ -81,6 +87,7 @@ struct UseCLI {
         use-cli — Headless verification tool for Use (Skydive-class macOS agent)
 
         Commands:
+          benchmark [trace-folder]    Summarize local timings by model without network calls
           permissions                 Check Screen Recording, Accessibility, and Secure Input status
           inspect                     Capture & prune frontmost app AXUIElement tree (9-stage pipeline)
           capture                     Benchmark ScreenCaptureKit + HW JPEG encoding

@@ -1,0 +1,147 @@
+import AccessibilityCore
+import ActionDSL
+import AppKit
+import CaptureCore
+import OverlayUI
+import InputCore
+
+@MainActor
+final class DesktopRuntime {
+    private struct Pin: Sendable {
+        let node: UIElementNode
+        let pid: pid_t
+        let text: String
+    }
+    private var pins: [String: Pin] = [:]
+    private var tracking: Task<Void, Never>?
+    private let graph: AXSnapshotter
+    private let overlay: ScreenOverlayController
+    var baseline: ScreenCaptureManager.Baseline?
+    var detail: String?
+    var failure: String?
+    var verifiedSelector: String?
+
+    init(graph: AXSnapshotter, overlay: ScreenOverlayController) {
+        self.graph = graph
+        self.overlay = overlay
+    }
+
+    func resolve(_ query: String) -> UIElementNode? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        if query.hasPrefix("#"), let id = Int(query.dropFirst()) {
+            return graph.liveNode(id, pid: app.processIdentifier)
+        }
+        let nodes = graph.captureSnapshot(for: app).root?.matches(query) ?? []
+        return nodes.count == 1 ? nodes.first : nil
+    }
+
+    func run(_ command: LocalCommand, capture: ScreenCaptureManager,
+             stale: @escaping @Sendable () -> Bool) async throws {
+        func fail(_ message: String) { failure = message; detail = message }
+        switch command {
+        case let .waitFor(kind, target):
+            if kind == .changed || kind == .settled {
+                let success = try await capture.waitForUISettle(since: baseline ?? capture.baseline(),
+                    maxWaitMs: 2000, firstChange: kind == .changed)
+                if success { detail = "Verified visual \(kind.rawValue)" }
+                else { fail("No verified visual \(kind.rawValue). Observe again.") }
+                return
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                try Task.checkCancellation()
+                if stale() { throw InputExecutionError.interruptedByUser }
+                if let app = NSWorkspace.shared.frontmostApplication {
+                    let matched: Bool
+                    if kind == .app {
+                        matched = app.localizedName?.caseInsensitiveCompare(target) == .orderedSame || app.bundleIdentifier == target
+                    } else if target.hasPrefix("#"), kind != .window {
+                        matched = resolve(target).map { kind != .focused || $0.isFocused } ?? false
+                    } else {
+                        let graph = self.graph
+                        let snap = await Task.detached(priority: .userInitiated) { graph.captureSnapshot(for: app) }.value
+                        if kind == .window { matched = snap.windowTitle?.localizedCaseInsensitiveContains(target) == true }
+                        else {
+                            let nodes = snap.root?.matches(target) ?? []
+                            matched = kind == .focused ? nodes.contains(where: \.isFocused) : !nodes.isEmpty
+                        }
+                    }
+                    if matched, app.isActive {
+                        detail = "Verified \(command.description)"
+                        return
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(65))
+            } while ContinuousClock.now < deadline
+            fail("Timed out: \(command.description). Re-inspect.")
+        case let .press(target), let .focus(target), let .pin(target, _):
+            guard let app = NSWorkspace.shared.frontmostApplication, let node = resolve(target), app.isActive else {
+                fail("Missing, ambiguous or stale target \(target). Re-inspect.")
+                return
+            }
+            if case let .pin(_, text) = command {
+                guard attach(node, pid: app.processIdentifier, text: text) else { fail("Pin unavailable"); return }
+                detail = "Attached to #\(node.id)"
+                return
+            }
+            let focus = command == .focus(target)
+            guard !stale(), graph.liveNode(node.id, pid: app.processIdentifier, focus: focus, expected: node) != nil
+            else { fail("AX rejected \(command.description). Obtain fresh observation."); return }
+            verifiedSelector = node.label
+            detail = focus ? "Verified focus" : "AX press accepted; effect not yet verified"
+        default: fail("Invalid control flow. Re-plan.")
+        }
+    }
+
+    func attach(_ node: UIElementNode, pid: pid_t, text: String) -> Bool {
+        let key = "live-\(node.id)"
+        guard node.frame != nil, pins[key] != nil || pins.count < 48 else { return false }
+        pins[key] = Pin(node: node, pid: pid, text: text)
+        overlay.showOverlay()
+        render(key, node: node)
+        track()
+        return true
+    }
+
+    private func render(_ id: String, node: UIElementNode) {
+        guard let pin = pins[id], let rect = node.frame, let transform = overlay.model.activeTransform else { return }
+        let bounds = transform.primaryRegion.desktopBounds
+        let x = rect.maxX + 155 < bounds.maxX ? rect.maxX + 85 : max(bounds.minX + 80, rect.minX - 85)
+        let point = transform.toPicturePoint(desktopPoint: CGPoint(x: x, y: rect.midY))
+        guard let point else { overlay.model.hiddenPins.insert(id); return }
+        if overlay.model.hiddenPins.contains(id) { overlay.model.hiddenPins.remove(id) }
+        let text = pin.text.replacingOccurrences(of: "{value}", with: String((node.value ?? node.label).prefix(80)))
+        let spec = DrawingSpec(id: id, kind: .card, points: [point], width: 140, text: text)
+        if overlay.model.drawings.first(where: { $0.id == id }) != spec {
+            overlay.model.addDrawing(spec, transform: nil)
+        }
+    }
+
+    private func track() {
+        guard tracking == nil else { return }
+        tracking = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self else { return }
+                let model = overlay.model
+                let visible = Set(model.drawings.map(\.id))
+                pins = pins.filter { visible.contains($0.key) }
+                if pins.isEmpty { model.hiddenPins.removeAll(); tracking = nil; return }
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let graph = self.graph
+                let current = pins
+                let live = await Task.detached(priority: .utility) {
+                    current.compactMapValues { pin in
+                        pin.pid == front ? graph.liveNode(pin.node.id, pid: pin.pid) : nil
+                    }
+                }.value
+                for (id, pin) in current where model.drawings.contains(where: { $0.id == id }) {
+                    if let node = live[id], node.role == pin.node.role, node.title == pin.node.title,
+                       pin.text.contains("{value}") || node.label == pin.node.label {
+                        render(id, node: node)
+                    } else if !model.hiddenPins.contains(id) { model.hiddenPins.insert(id) }
+                }
+            }
+        }
+    }
+}

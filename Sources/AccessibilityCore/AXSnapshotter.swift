@@ -62,6 +62,23 @@ public struct UIElementNode: Sendable, Equatable {
     }
 }
 
+extension UIElementNode {
+    public var label: String { [title, descriptionText, value].compactMap { $0 }.first { !$0.isEmpty } ?? "" }
+
+    public func columnCandidates(in bounds: CGRect) -> [UIElementNode] {
+        let own = frame.map { bounds.contains(CGPoint(x: $0.midX, y: $0.midY)) && $0.height >= 8 } ?? false
+        let usable = own && isEnabled && !label.isEmpty && label.count <= 200 &&
+            ["AXStaticText","AXLink","AXRow","AXCell","AXButton","AXHeading"].contains(role)
+        return (usable ? [self] : []) + children.flatMap { $0.columnCandidates(in: bounds) }
+    }
+
+    public func matches(_ selector: String) -> [UIElementNode] {
+        let direct = selector.hasPrefix("#") ? Int(selector.dropFirst()) == id :
+            (!selector.isEmpty && label.caseInsensitiveCompare(selector) == .orderedSame)
+        return (direct && isEnabled ? [self] : []) + children.flatMap { $0.matches(selector) }
+    }
+}
+
 public struct AccessibilitySnapshot: Sendable {
     public let appName: String
     public let bundleID: String?
@@ -95,7 +112,7 @@ public struct AccessibilitySnapshot: Sendable {
                     if !clean.isEmpty || role == "TextField" || role == "TextArea" || role == "SearchField" {
                         let clipped = clean.count > 44 ? String(clean.prefix(44)) + "…" : clean
                         let focusTag = node.isFocused ? "*" : ""
-                        items.append("\(role)\(focusTag) \"\(clipped)\" @(\(Int(r.midX)),\(Int(r.midY)))")
+                        items.append("#\(node.id) \(role)\(focusTag) \"\(clipped)\" @(\(Int(r.midX)),\(Int(r.midY)))")
                     }
                 }
             }
@@ -322,6 +339,54 @@ public struct UIElementTreePruner: Sendable {
 // MARK: - Transactional AXUIElement Snapshotter
 
 public final class AXSnapshotter: @unchecked Sendable {
+    // The AX object, not its traversal position, owns the ID. Never reuse IDs
+    // after navigation. Serialize access because capture runs off the main thread.
+    private struct Identity: Hashable {
+        let handle: AXUIElement
+        static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.handle, rhs.handle) }
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(handle)) }
+    }
+    private let graphLock = NSLock()
+    private var ids: [Identity: Int] = [:]
+    private var handles: [Int: AXUIElement] = [:]
+    private var nextID = 0
+    private var currentWindow: AXUIElement?
+    private var cached: (time: Double, sample: Double, snapshot: AccessibilitySnapshot)?
+    private var owner: pid_t = -1
+
+    public func liveNode(_ id: Int, pid: pid_t, focus: Bool? = nil, expected: UIElementNode? = nil) -> UIElementNode? {
+        graphLock.lock()
+        defer { graphLock.unlock() }
+        guard pid == owner, let element = handles[id], let currentWindow else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window, CFEqual(window, currentWindow),
+              let role = copyStringAttribute(element, kAXRoleAttribute as CFString),
+              let frame = copyFrameAttribute(element), !frame.isEmpty,
+              copyFrameAttribute(currentWindow)?.contains(CGPoint(x: frame.midX, y: frame.midY)) == true,
+              copyBoolAttribute(element, kAXEnabledAttribute as CFString) != false else { return nil }
+        let node = UIElementNode(id: id, role: role,
+            title: copyStringAttribute(element, kAXTitleAttribute as CFString),
+            value: copyStringAttribute(element, kAXValueAttribute as CFString),
+            descriptionText: copyStringAttribute(element, kAXDescriptionAttribute as CFString),
+            isFocused: copyBoolAttribute(element, kAXFocusedAttribute as CFString) ?? false,
+            frame: frame)
+        if let expected, node.role != expected.role || node.label != expected.label { return nil }
+        if let focus {
+            guard node.isInteractiveRole, !Self.isSecureInputActive(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+            if focus {
+                guard AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success,
+                      copyBoolAttribute(element, kAXFocusedAttribute as CFString) == true else { return nil }
+            } else {
+                guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else { return nil }
+            }
+        }
+        return node
+    }
+
     private let pruner = UIElementTreePruner()
     public var maxDepth: Int = 10
     public var maxElements: Int = 400
@@ -337,7 +402,9 @@ public final class AXSnapshotter: @unchecked Sendable {
         captureSnapshot(for: NSWorkspace.shared.frontmostApplication)
     }
 
-    public func captureSnapshot(for targetApp: NSRunningApplication?) -> AccessibilitySnapshot {
+    public func captureSnapshot(for targetApp: NSRunningApplication?, sample: Double? = nil, raw: Bool = false) -> AccessibilitySnapshot {
+        graphLock.lock()
+        defer { graphLock.unlock() }
         let t0 = ProcessInfo.processInfo.systemUptime
         let secureInput = Self.isSecureInputActive()
 
@@ -381,11 +448,25 @@ public final class AXSnapshotter: @unchecked Sendable {
             focusedSummary = fTitle.map { "\(fRole) \"\($0)\"" } ?? fRole
         }
 
+        if !raw, let sample, sample > 0, let cached, cached.sample == sample, t0 - cached.time < 1.2,
+           cached.snapshot.isSecureInputActive == secureInput, cached.snapshot.selectedText == selectedText,
+           cached.snapshot.focusedElementSummary == focusedSummary, cached.snapshot.windowTitle == windowTitle,
+           owner == app.processIdentifier, let currentWindow, CFEqual(currentWindow, rootAX) {
+            return cached.snapshot
+        }
+        cached = nil
+        if owner != app.processIdentifier || currentWindow.map({ !CFEqual($0, rootAX) }) != false {
+            ids.removeAll()
+        }
+        currentWindow = rootAX
+        owner = app.processIdentifier
+        handles.removeAll(keepingCapacity: true)
         var counter = 0
         let rawTree = traverse(rootAX, depth: 0, counter: &counter)
-        let prunedTree = rawTree.map { pruner.prune($0) }
+        ids = ids.filter { handles[$0.value] != nil }
+        let prunedTree = raw ? rawTree : rawTree.map { pruner.prune($0) }
 
-        return AccessibilitySnapshot(
+        let snapshot = AccessibilitySnapshot(
             appName: app.localizedName ?? "Unknown",
             bundleID: app.bundleIdentifier,
             windowTitle: windowTitle,
@@ -395,29 +476,54 @@ public final class AXSnapshotter: @unchecked Sendable {
             root: prunedTree,
             captureMs: (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
         )
+        if let sample, !raw { cached = (t0, sample, snapshot) }
+        return snapshot
     }
+
+    private static let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
+        kAXValueAttribute, kAXDescriptionAttribute, "AXURL", kAXEnabledAttribute, kAXFocusedAttribute,
+        kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
 
     private func traverse(_ element: AXUIElement, depth: Int, counter: inout Int) -> UIElementNode? {
         guard depth <= maxDepth, counter < maxElements else { return nil }
         counter += 1
-        let myID = counter
+        let key = Identity(handle: element)
+        if ids[key] == nil { nextID += 1; ids[key] = nextID }
+        let myID = ids[key]!
+        guard handles[myID] == nil else { return nil }
+        handles[myID] = element
 
-        let role = copyStringAttribute(element, kAXRoleAttribute as CFString) ?? "AXUnknown"
-        let subrole = copyStringAttribute(element, kAXSubroleAttribute as CFString)
-        let title = copyStringAttribute(element, kAXTitleAttribute as CFString)
-        let value = copyStringAttribute(element, kAXValueAttribute as CFString)
-        let desc = copyStringAttribute(element, kAXDescriptionAttribute as CFString)
-        let url = copyStringAttribute(element, "AXURL" as CFString)
-        let isEnabled = copyBoolAttribute(element, kAXEnabledAttribute as CFString) ?? true
-        let isFocused = copyBoolAttribute(element, kAXFocusedAttribute as CFString) ?? false
-        let frame = copyFrameAttribute(element)
+        // One cross-process request per node where the app supports batching.
+        var result: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, Self.attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &result)
+        let batch = result as? [AnyObject]
+        func read(_ index: Int) -> AnyObject? {
+            if status == .success, let batch, batch.count == Self.attributes.count { return batch[index] }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, Self.attributes[index] as CFString, &value) == .success else { return nil }
+            return value
+        }
+        let role = read(0) as? String ?? "AXUnknown"
+        let subrole = read(1) as? String
+        let title = read(2) as? String
+        let value = read(3) as? String
+        let desc = read(4) as? String
+        let link = read(5)
+        let url = link as? String ?? (link as? URL)?.absoluteString
+        let isEnabled = (read(6) as? NSNumber)?.boolValue ?? true
+        let isFocused = (read(7) as? NSNumber)?.boolValue ?? false
+        var frame: CGRect?
+        if let p = read(8), let s = read(9), CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() {
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            if AXValueGetValue(p as! AXValue, .cgPoint, &origin), AXValueGetValue(s as! AXValue, .cgSize, &size) {
+                frame = CGRect(origin: origin, size: size)
+            }
+        }
 
         var children: [UIElementNode] = []
         if depth < maxDepth, counter < maxElements {
-            var childrenObj: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenObj) == .success,
-               let axChildren = childrenObj as? [AXUIElement]
-            {
+            if let axChildren = read(10) as? [AXUIElement] {
                 children.reserveCapacity(min(axChildren.count, 32))
                 for child in axChildren {
                     if counter >= maxElements { break }

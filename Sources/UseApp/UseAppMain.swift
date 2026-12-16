@@ -27,6 +27,10 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var composerPanel: NSPanel?
     private var settingsWindow: NSWindow?
+    private var columnWindow: NSWindow?
+    private var fillWindow: NSWindow?
+    private var skillsWindow: NSWindow?
+    private let fill = AutofillModel()
     private var hotKey: GlobalHotKey?
     private var activeAppObserver: NSObjectProtocol?
 
@@ -112,6 +116,9 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func wireComposerCallbacks() {
+        composerModel.onColumn = { [weak self] task in self?.showColumn(task) }
+        composerModel.onAutofill = { [weak self] in self?.showAutofill() }
+        composerModel.onSkills = { [weak self] in self?.showSkills() }
         composerModel.onSubmitPrompt = { [weak self] prompt in
             self?.coordinator?.submitPromptOrSteer(prompt)
         }
@@ -160,6 +167,8 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Toggle Use (Ctrl+Space)", action: #selector(menuToggleComposer), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Autofill files…", action: #selector(showAutofill), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Learned skills…", action: #selector(showSkills), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Clear On-Screen Drawings", action: #selector(menuClearDrawings), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Export Last Session Trace…", action: #selector(menuExportLastTrace), keyEquivalent: "e"))
@@ -180,6 +189,69 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
                 self?.toggleComposer()
             }
         }
+    }
+
+    private func toolWindow<V: View>(_ title: String, _ view: V, previous: NSWindow?) -> NSWindow {
+        let window = previous ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 730, height: 525),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view)
+        if previous == nil { window.center() }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private func showColumn(_ instruction: String) {
+        guard let coordinator, !composerModel.isRunning, let app = coordinator.activeTargetApp() else { return }
+        let graph = coordinator.axSnapshotter
+        composerModel.statusText = "Finding visible rows..."
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                async let capture = coordinator.capture.captureFrame()
+                let snap = await Task.detached { graph.captureSnapshot(for: app, raw: true) }.value
+                let frame = try await capture
+                let bounds = frame.transform.primaryRegion.desktopBounds
+                let rows = snap.root?.columnCandidates(in: bounds) ?? []
+                guard !snap.isSecureInputActive, !rows.isEmpty else {
+                    composerModel.statusText = "No readable rows in this window"
+                    return
+                }
+                composerModel.statusText = "Select rows to fill"
+                let view = ScreenColumn(rows: rows, instruction: instruction, config: coordinator.engine.configuration) { [weak self] selected in
+                    guard let self, !self.composerModel.isRunning else { return }
+                    self.columnWindow?.orderOut(nil)
+                    app.activate()
+                    coordinator.overlayController.model.activeTransform = frame.transform
+                    var count = 0
+                    for (row, value) in selected {
+                        if let live = graph.liveNode(row.id, pid: app.processIdentifier), live.label == row.label,
+                           coordinator.runtime.attach(live, pid: app.processIdentifier, text: value) { count += 1 }
+                    }
+                    self.composerModel.drawingCount = self.overlayController.logicalDrawingGroupCount
+                    self.composerModel.statusText = "Pinned \(count) of \(selected.count) - stale rows skipped"
+                }
+                self.columnWindow = self.toolWindow("Use - Screen Autofill - \(snap.appName)", view, previous: self.columnWindow)
+            } catch { composerModel.errorBanner = error.localizedDescription }
+        }
+    }
+
+    @objc private func showAutofill() {
+        guard let coordinator else { return }
+        fillWindow = toolWindow("Use · Autofill", AutofillView(model: fill, library: coordinator.library,
+            learn: coordinator.autoLearnEnabled), previous: fillWindow)
+    }
+
+    @objc private func showSkills() {
+        guard let coordinator else { return }
+        let view = SkillsView(library: coordinator.library, run: { [weak self] skill in
+            self?.skillsWindow?.orderOut(nil)
+            self?.showComposer(focus: false)
+            self?.coordinator?.review(skill)
+        })
+        skillsWindow = toolWindow("Use · Learned skills", view, previous: skillsWindow)
     }
 
     @objc private func menuToggleComposer() { toggleComposer() }
@@ -263,6 +335,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     @objc private func menuQuit() {
+        coordinator?.research.stop()
         coordinator?.stopSession()
         NSApp.terminate(nil)
     }
@@ -313,6 +386,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             }
             panel.contentView = NSHostingView(rootView: FloatingComposerView(viewModel: composerModel, voice: voiceController))
             composerPanel = panel
+            coordinator?.executor.composerPanel = panel
         } else {
             let curH = composerPanel?.frame.height ?? initialHeight
             composerPanel?.setFrame(NSRect(x: originX, y: visible.maxY - curH - 12, width: panelWidth, height: curH), display: true)
@@ -397,6 +471,8 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             },
             onResetMemory: { [weak self] in
                 self?.coordinator?.memoryStore.resetAllMemory()
+                self?.coordinator?.library.clear()
+                self?.composerModel.suggestion = nil
             },
             onExportTrace: { [weak self] summary in
                 self?.exportTraceDirectoryWithDialog(summary.directoryURL)

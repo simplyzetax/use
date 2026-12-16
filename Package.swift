@@ -109,6 +109,7 @@ let package = Package(
         .testTarget(
             name: "UseTests",
             dependencies: [
+                "CaptureCore",
                 "ActionDSL",
                 "InputCore",
                 "AccessibilityCore",

@@ -60,6 +60,11 @@ public struct SafetyGuardrails: Sendable {
     public init() {}
 
     public func evaluate(_ action: DesktopAction, context: Context) -> SafetyAssessment {
+        if case .rhythm = action,
+           context.isSecureInputActive || Self.terminalBundleIDs.contains(context.frontmostBundleID ?? "") ||
+           Self.messagingBundleIDs.contains(context.frontmostBundleID ?? "") {
+            return SafetyAssessment(.block(reason: "Timed keyboard input is unavailable in this context."))
+        }
         // 1. Never blindly type into macOS Secure Input (password/keychain/Touch ID prompts)
         if context.isSecureInputActive {
             switch action {

@@ -70,6 +70,7 @@ public final class ScreenOverlayModel: ObservableObject {
     @Published public var agentStatusTag: String?
     @Published public var isAgentActive: Bool = false
     @Published public var ripples: [ClickRippleEvent] = []
+    @Published public var hiddenPins: Set<String> = []
     @Published public var drawings: [DrawingSpec] = []
     @Published public var userOffsets: [String: CGSize] = [:]
     @Published public var hoveredDrawingIDs: Set<String> = []
@@ -438,7 +439,7 @@ public final class ScreenOverlayController {
     /// Skydive-style `hoverGroups`: clusters drawings sharing `groupID` OR spatially touching/nearby (within 44pt)
     /// into a single dismissible drawing group with ONE frosted `×` close button!
     private func computeHoverGroups() -> [HoverGroup] {
-        let specs = model.drawings
+        let specs = model.drawings.filter { !model.hiddenPins.contains($0.id) }
         let n = specs.count
         guard n > 0 else { return [] }
 
@@ -808,7 +809,7 @@ private struct DesktopCanvasOverlayView: View {
             }
 
             // Liquid Glass Platters, Styled Labels (with [[sf:...]] icons), and On-Screen Text Cards
-            ForEach(model.drawings.filter { isSwiftUICardKind($0.kind) }) { spec in
+            ForEach(model.drawings.filter { isSwiftUICardKind($0.kind) && !model.hiddenPins.contains($0.id) }) { spec in
                 annotationCardView(spec)
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
             }

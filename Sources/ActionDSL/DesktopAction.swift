@@ -376,11 +376,15 @@ public enum DesktopAction: Sendable, Equatable {
     case holdKey(key: String)
     case holdMouse(button: MouseButton)
     case release
+    case releaseKey(String)
+    case rhythm(PracticePlan, adapt: Bool)
     case text(String)
     case hotkey(SymbolicHotKey)
     case sleep(milliseconds: Int)
     case wait(milliseconds: Int)
     case inspect
+    case research(query: String, resume: Bool)
+    case local(LocalCommand)
     case confirm(milliseconds: Int, point: CGPoint, reason: String)
     case cancelConfirmation
     case draw(DrawingSpec)
@@ -415,6 +419,8 @@ public enum DesktopAction: Sendable, Equatable {
             return "Hold \(btn.rawValue) mouse"
         case .release:
             return "Release input"
+        case .releaseKey(let key): return "Release " + key
+        case let .rhythm(plan, adapt): return (adapt ? "practice " : "rhythm ") + plan.specification
         case let .text(s):
             let preview = s.count > 24 ? String(s.prefix(24)) + "…" : s
             return "Type \"\(preview)\""
@@ -422,6 +428,8 @@ public enum DesktopAction: Sendable, Equatable {
             return "Hotkey \(hk.rawValue)"
         case let .sleep(ms), let .wait(ms):
             return "Wait \(ms) ms"
+        case let .local(cmd): return cmd.description
+        case .research: return "Background research"
         case .inspect:
             return "Inspect UI tree"
         case let .confirm(_, _, reason):

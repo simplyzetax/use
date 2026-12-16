@@ -275,6 +275,8 @@ public final class StreamingCommandParser: @unchecked Sendable {
         let verb = verbSub.lowercased()
         let rest = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
 
+        if let local = LocalCommand.parse(verb, rest) { return .local(local) }
+
         // Handle compact forms without space (e.g. move100,200, move+10,-20 1500, scroll-300, sleep250)
         if verb.hasPrefix("move"), verb.count > 4 {
             let arg = String(verb.dropFirst(4)) + (rest.isEmpty ? "" : " " + rest)
@@ -309,7 +311,10 @@ public final class StreamingCommandParser: @unchecked Sendable {
         case "hold":
             return parseHold(rest)
         case "release":
-            return .release
+            return rest.isEmpty || rest.lowercased() == "all" ? .release : .releaseKey(rest.lowercased())
+        case "practice", "rhythm":
+            guard let plan = PracticePlan(rest) else { return .local(.invalid) }
+            return .rhythm(plan, adapt: verb == "practice")
         case "text", "type":
             return .text(rest)
         case "hotkey":
@@ -325,6 +330,10 @@ public final class StreamingCommandParser: @unchecked Sendable {
             return .wait(milliseconds: 300)
         case "inspect":
             return .inspect
+        case "research", "research_then":
+            let query = unquote(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { return nil }
+            return .research(query: query, resume: verb == "research_then")
         case "confirm":
             return parseConfirm(rest)
         case "confirm.cancel":
@@ -1100,6 +1109,8 @@ public final class StreamingCommandParser: @unchecked Sendable {
             }
         case "inspect":
             return .inspect
+        case "research", "research_then":
+            if let query = params["query"] { return parseCompletedLine(name + " " + query) }
         case "status":
             if let msg = params["message"] ?? params["text"] {
                 return .status(msg)
