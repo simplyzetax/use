@@ -1,0 +1,91 @@
+import AccessibilityCore
+import ActionDSL
+import CaptureCore
+import CerebrasEngine
+import Foundation
+import InputCore
+import MemoryStore
+
+@main
+struct UseCLI {
+    static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let cmd = args.first else {
+            printUsage()
+            return
+        }
+
+        switch cmd {
+        case "inspect":
+            let ax = AXSnapshotter()
+            let snap = ax.captureFrontmostSnapshot()
+            print(String(format: "Captured AX tree in %.1f ms", snap.captureMs))
+            print(snap.renderCompact(transform: nil, maxLines: 100))
+
+        case "capture":
+            let cap = ScreenCaptureManager()
+            do {
+                let frame = try await cap.captureFrame()
+                let kb = Double(frame.jpegData.count) / 1024.0
+                print(String(format: "Captured %dx%d JPEG (%.1f KB) | capture=%.1f ms encode=%.1f ms | %@", Int(frame.pictureSize.width), Int(frame.pictureSize.height), kb, frame.captureMs, frame.encodeMs, frame.displaySummary))
+                await cap.stopStream()
+            } catch {
+                fputs("Capture error: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
+        case "permissions":
+            print("Screen Recording: \(ScreenCaptureManager.hasScreenRecordingPermission() ? "GRANTED" : "MISSING")")
+            print("Accessibility:    \(DesktopExecutor.hasAccessibilityPermission(prompt: false) ? "GRANTED" : "MISSING")")
+            print("Secure Input:     \(AXSnapshotter.isSecureInputActive() ? "ACTIVE" : "inactive")")
+
+        case "ping-cerebras":
+            await ping(provider: .cerebras, modelOverride: args.dropFirst().first)
+
+        case "ping-openrouter":
+            await ping(provider: .openRouter, modelOverride: args.dropFirst().first)
+
+        default:
+            printUsage()
+        }
+    }
+
+    static func ping(provider: ProviderPreset, modelOverride: String?) async {
+        let key = ProcessInfo.processInfo.environment[provider.envVarName] ?? ""
+        guard !key.isEmpty else {
+            fputs("Set \(provider.envVarName) to test \(provider.displayName).\n", stderr)
+            exit(1)
+        }
+        let cap = ScreenCaptureManager()
+        do {
+            let frame = try await cap.captureFrame()
+            let cfg = EngineConfiguration(provider: provider, apiKey: key, model: modelOverride ?? provider.defaultModel, speedTier: .fastest)
+            let engine = CerebrasEngine(configuration: cfg)
+            engine.resetSession(pictureSize: frame.pictureSize, cursorSpeed: .fast, memoryPreamble: "")
+            let res = try await engine.streamNextTurn(
+                observationText: "Describe what app is open in one short status line: status \"...\" then done \"ok\"",
+                frame: frame,
+                reasoningEffort: .none,
+                onTokenChunk: { print($0, terminator: ""); fflush(stdout) }
+            )
+            print(String(format: "\n--- %@ (%@) | TTFT: %.0f ms | Decode: %.0f ms | Tokens: in=%d (cached=%d) out=%d ---", provider.displayName, cfg.model, res.ttftMs, res.decodeMs, res.promptTokens, res.cachedTokens, res.completionTokens))
+            await cap.stopStream()
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func printUsage() {
+        print("""
+        use-cli — Headless verification tool for Use (Skydive-class macOS agent)
+
+        Commands:
+          permissions                 Check Screen Recording, Accessibility, and Secure Input status
+          inspect                     Capture & prune frontmost app AXUIElement tree (9-stage pipeline)
+          capture                     Benchmark ScreenCaptureKit + HW JPEG encoding
+          ping-cerebras [model]       Test a streaming turn against Cerebras (CEREBRAS_API_KEY)
+          ping-openrouter [model]     Test a streaming turn against OpenRouter (OPENROUTER_API_KEY)
+        """)
+    }
+}

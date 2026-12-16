@@ -1,0 +1,1015 @@
+import CoreGraphics
+import Foundation
+
+/// Parses a streaming token feed (e.g. Cerebras SSE chunks at ~2,000 tok/s) into
+/// Skydive-style `begin` -> `delta` -> `ready` -> `cancelled` command updates.
+///
+/// Key speedup: as soon as a `text ` prefix is observed, every subsequent token chunk
+/// is emitted immediately as `.delta(appendText:)` so the OS types in real time while
+/// the model is still decoding!
+public final class StreamingCommandParser: @unchecked Sendable {
+    private var lineBuffer: String = ""
+    private var activeTextCommandID: String?
+    private var accumulatedText: String = ""
+    private var nextCommandNumber: Int = 1
+    private var insideCodeFence: Bool = false
+    private var insideActionsTag: Bool = false
+    private var seenActionsTag: Bool = false
+    private var hasTextDeltaEmitted: Bool = false
+    private var pendingDSMLInvokeName: String?
+    private var pendingDSMLParams: [String: String] = [:]
+
+    public init() {}
+
+    public func reset() {
+        lineBuffer.removeAll(keepingCapacity: true)
+        activeTextCommandID = nil
+        accumulatedText.removeAll(keepingCapacity: true)
+        insideCodeFence = false
+        insideActionsTag = false
+        seenActionsTag = false
+        hasTextDeltaEmitted = false
+        pendingDSMLInvokeName = nil
+        pendingDSMLParams.removeAll()
+    }
+
+    /// Feed incremental UTF-8 text tokens from SSE. Returns any updates ready for immediate dispatch.
+    public func feed(_ chunk: String) -> [StreamingCommandUpdate] {
+        var updates: [StreamingCommandUpdate] = []
+        guard !chunk.isEmpty else { return updates }
+
+        for ch in chunk {
+            if ch == "\r" { continue }
+            if ch == "\n" {
+                if let textID = activeTextCommandID {
+                    // Finalize streaming text command
+                    updates.append(StreamingCommandUpdate(
+                        commandID: textID,
+                        operation: .ready(.text(accumulatedText))
+                    ))
+                    activeTextCommandID = nil
+                    accumulatedText.removeAll(keepingCapacity: true)
+                    hasTextDeltaEmitted = false
+                    lineBuffer.removeAll(keepingCapacity: true)
+                } else {
+                    let completed = lineBuffer
+                    lineBuffer.removeAll(keepingCapacity: true)
+                    if let parsed = parseCompletedLine(completed) {
+                        let cmdID = allocateCommandID()
+                        updates.append(StreamingCommandUpdate(commandID: cmdID, operation: .ready(parsed)))
+                    }
+                }
+            } else {
+                lineBuffer.append(ch)
+
+                // Check if we're currently streaming a `text ` command live
+                if let textID = activeTextCommandID {
+                    accumulatedText.append(ch)
+                    updates.append(StreamingCommandUpdate(
+                        commandID: textID,
+                        operation: .delta(appendText: String(ch))
+                    ))
+                    hasTextDeltaEmitted = true
+                } else if lineBuffer.count == 5, lineBuffer == "text " {
+                    // Transition immediately to live streaming text mode!
+                    let textID = allocateCommandID()
+                    activeTextCommandID = textID
+                    accumulatedText.removeAll(keepingCapacity: true)
+                    hasTextDeltaEmitted = false
+                    updates.append(StreamingCommandUpdate(
+                        commandID: textID,
+                        operation: .begin(commandType: "text")
+                    ))
+                }
+            }
+        }
+        return updates
+    }
+
+    /// Flush any remaining buffered command at end-of-stream.
+    public func finish() -> [StreamingCommandUpdate] {
+        var updates: [StreamingCommandUpdate] = []
+        if let textID = activeTextCommandID {
+            updates.append(StreamingCommandUpdate(
+                commandID: textID,
+                operation: .ready(.text(accumulatedText))
+            ))
+            activeTextCommandID = nil
+            accumulatedText.removeAll(keepingCapacity: true)
+        } else if !lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let leftover = lineBuffer
+            lineBuffer.removeAll(keepingCapacity: true)
+            if let parsed = parseCompletedLine(leftover) {
+                updates.append(StreamingCommandUpdate(commandID: allocateCommandID(), operation: .ready(parsed)))
+            }
+        }
+        return updates
+    }
+
+    private func allocateCommandID() -> String {
+        defer { nextCommandNumber += 1 }
+        return "cmd_\(nextCommandNumber)"
+    }
+
+    // MARK: - Line Grammar Parser
+
+    public func parseCompletedLine(_ rawLine: String) -> DesktopAction? {
+        // Strip invisible zero-width characters (some models like DeepSeek inject U+200B inside tags)
+        let stripped = rawLine
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed.hasPrefix("```") {
+            insideCodeFence.toggle()
+            return nil
+        }
+        if trimmed == "<actions>" {
+            insideActionsTag = true
+            seenActionsTag = true
+            return nil
+        }
+        if trimmed == "</actions>" {
+            insideActionsTag = false
+            return nil
+        }
+        if trimmed.hasPrefix("#") || trimmed.hasPrefix("//") {
+            return nil
+        }
+
+        // Handle DeepSeek DSML / XML tool-call tags (including malformed / space-padded variants)
+        let normalizedForTag = trimmed.replacingOccurrences(of: "\u{FF5C}", with: "|")
+        let lowerTag = normalizedForTag.lowercased()
+        if lowerTag.contains("dsml")
+            || lowerTag.hasPrefix("<invoke")
+            || lowerTag.hasPrefix("< invoke")
+            || lowerTag.hasPrefix("</invoke")
+            || lowerTag.hasPrefix("</ invoke")
+            || lowerTag.hasPrefix("< /invoke")
+            || lowerTag.hasPrefix("< / invoke")
+            || lowerTag.hasPrefix("<calls")
+            || lowerTag.hasPrefix("</calls")
+            || lowerTag.hasPrefix("</ calls")
+            || lowerTag.hasPrefix("<parameter")
+            || lowerTag.hasPrefix("</parameter")
+        {
+            return parseDSMLOrXMLTag(normalizedForTag)
+        }
+
+        // Split verb & rest
+        let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        guard let verbSub = parts.first else { return nil }
+        let verb = verbSub.lowercased()
+        let rest = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+
+        // Handle compact forms without space (e.g. move100,200, move+10,-20 1500, scroll-300, sleep250)
+        if verb.hasPrefix("move"), verb.count > 4 {
+            let arg = String(verb.dropFirst(4)) + (rest.isEmpty ? "" : " " + rest)
+            return parseMove(arg)
+        }
+        if verb.hasPrefix("scroll"), verb.count > 6 {
+            let arg = String(verb.dropFirst(6)) + (rest.isEmpty ? "" : " " + rest)
+            return parseScroll(arg)
+        }
+        if verb.hasPrefix("sleep"), verb.count > 5, rest.isEmpty {
+            let arg = String(verb.dropFirst(5))
+            if let ms = Int(arg) { return .sleep(milliseconds: max(0, ms)) }
+        }
+
+        switch verb {
+        case "move":
+            return parseMove(rest)
+        case "click":
+            return parseClick(rest, defaultCount: 1)
+        case "double_click", "doubleclick", "dblclick":
+            return parseClick(rest, defaultCount: 2)
+        case "triple_click", "tripleclick":
+            return parseClick(rest, defaultCount: 3)
+        case "right_click", "rightclick":
+            return parseClick(rest.isEmpty ? "right" : "right \(rest)", defaultCount: 1)
+        case "drag":
+            return parseDrag(rest)
+        case "scroll":
+            return parseScroll(rest)
+        case "press", "key":
+            return parsePress(rest)
+        case "hold":
+            return parseHold(rest)
+        case "release":
+            return .release
+        case "text", "type":
+            return .text(rest)
+        case "hotkey":
+            if let hk = SymbolicHotKey(rawValue: rest.lowercased()) {
+                return .hotkey(hk)
+            }
+            return nil
+        case "sleep":
+            if let ms = Int(rest) { return .sleep(milliseconds: max(0, ms)) }
+            return .sleep(milliseconds: 250)
+        case "wait":
+            if let ms = Int(rest) { return .wait(milliseconds: max(0, ms)) }
+            return .wait(milliseconds: 300)
+        case "inspect":
+            return .inspect
+        case "confirm":
+            return parseConfirm(rest)
+        case "confirm.cancel":
+            return .cancelConfirmation
+        case "box", "rect", "fill", "line", "arrow", "circle", "arc", "polyline", "ink", "label", "platter", "card":
+            return parseDrawing(kind: verb, rest: rest)
+        case "edit_drawing", "update_drawing", "move_drawing":
+            return parseEditDrawing(rest)
+        case "expand_drawing", "extend_drawing", "append_drawing":
+            return parseExpandDrawing(rest)
+        case "remove_drawing", "delete_drawing", "erase_drawing":
+            let target = unquote(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else { return nil }
+            return .removeDrawing(targetID: target)
+        case "clear_annotations", "annotations.clear", "clear":
+            return .clearAnnotations
+        case "vfs_list":
+            return .vfs(.list)
+        case "vfs_read":
+            return parseVFSRead(rest)
+        case "vfs_write":
+            return parseVFSWrite(rest, append: false)
+        case "vfs_append":
+            return parseVFSWrite(rest, append: true)
+        case "vfs_patch":
+            return parseVFSPatch(rest)
+        case "vfs_delete", "vfs_rm":
+            let p = unquote(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { return nil }
+            return .vfs(.delete(path: p))
+        case "vfs_search":
+            guard !rest.isEmpty else { return nil }
+            return .vfs(.search(query: unquote(rest)))
+        case "memorize", "remember":
+            return parseMemorize(rest)
+        case "history_search":
+            guard !rest.isEmpty else { return nil }
+            return .vfs(.historySearch(query: unquote(rest)))
+        case "history_recent":
+            let lim = Int(rest.trimmingCharacters(in: .whitespaces)) ?? 8
+            return .vfs(.historyRecent(limit: max(1, min(30, lim))))
+        case "status":
+            return .status(unquote(rest).replacingOccurrences(of: "\\n", with: "\n"))
+        case "open_app", "openapp", "launch":
+            guard !rest.isEmpty else { return nil }
+            return .openApp(unquote(rest))
+        case "open_url", "openurl":
+            guard !rest.isEmpty else { return nil }
+            return .openURL(unquote(rest))
+        case "done", "finish":
+            return .done(summary: unquote(rest).replacingOccurrences(of: "\\n", with: "\n"))
+        case "stop", "hangup":
+            return .stop(reason: rest.isEmpty ? nil : unquote(rest).replacingOccurrences(of: "\\n", with: "\n"))
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Sub-Parsers
+
+    private func parseMove(_ rest: String) -> DesktopAction? {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let coordToken = tokens.first else { return nil }
+        let coords = coordToken.split(separator: ",").map(String.init)
+        guard coords.count == 2,
+              let x = Double(coords[0]),
+              let y = Double(coords[1])
+        else { return nil }
+        let isRelative = coords[0].hasPrefix("+") || coords[0].hasPrefix("-") || coords[1].hasPrefix("+") || coords[1].hasPrefix("-")
+        let speed = tokens.count > 1 ? Double(tokens[1]) : nil
+        return .move(x: x, y: y, relative: isRelative, speed: speed)
+    }
+
+    private func parseClick(_ rest: String, defaultCount: Int) -> DesktopAction {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var button: MouseButton = .left
+        var count = defaultCount
+        var point: CGPoint?
+
+        for tok in tokens {
+            let lower = tok.lowercased()
+            if let b = MouseButton(rawValue: lower) {
+                button = b
+            } else if lower == "double" || lower == "2" {
+                count = 2
+            } else if lower == "triple" || lower == "3" {
+                count = 3
+            } else if let pt = parsePoint(tok) {
+                point = pt
+            }
+        }
+        return .click(button: button, count: count, point: point)
+    }
+
+    private func parseDrag(_ rest: String) -> DesktopAction? {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var points: [CGPoint] = []
+        var button: MouseButton = .left
+        var speed: Double?
+
+        for tok in tokens {
+            if let pt = parsePoint(tok) {
+                points.append(pt)
+            } else if let b = MouseButton(rawValue: tok.lowercased()) {
+                button = b
+            } else if let spd = Double(tok) {
+                speed = spd
+            }
+        }
+        if points.count >= 2 {
+            return .drag(from: points[0], to: points[1], button: button, speed: speed)
+        } else if points.count == 1 {
+            return .drag(from: nil, to: points[0], button: button, speed: speed)
+        }
+        return nil
+    }
+
+    private func parseScroll(_ rest: String) -> DesktopAction? {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let first = tokens.first else { return nil }
+        let comps = first.split(separator: ",").map(String.init)
+        guard let dy = Int(comps[0]) else { return nil }
+        let dx = comps.count > 1 ? (Int(comps[1]) ?? 0) : 0
+        let pt = tokens.count > 1 ? parsePoint(tokens[1]) : nil
+        return .scroll(dy: dy, dx: dx, point: pt)
+    }
+
+    private func parsePress(_ rest: String) -> DesktopAction? {
+        guard !rest.isEmpty else { return nil }
+        let normalized = rest.replacingOccurrences(of: " ", with: "+")
+        let keys = normalized
+            .split(separator: "+")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !keys.isEmpty else { return nil }
+        return .press(keys: keys)
+    }
+
+    private func parseHold(_ rest: String) -> DesktopAction? {
+        let lower = rest.lowercased()
+        if let btn = MouseButton(rawValue: lower) {
+            return .holdMouse(button: btn)
+        }
+        guard !lower.isEmpty else { return nil }
+        return .holdKey(key: lower)
+    }
+
+    private func parseConfirm(_ rest: String) -> DesktopAction? {
+        if rest.lowercased() == "cancel" {
+            return .cancelConfirmation
+        }
+        let tokens = rest.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 2,
+              let ms = Int(tokens[0]),
+              let pt = parsePoint(tokens[1])
+        else { return nil }
+        let reason = tokens.count > 2 ? unquote(tokens[2]) : "Review action"
+        return .confirm(milliseconds: max(500, ms), point: pt, reason: reason)
+    }
+
+    private func parseDrawing(kind: String, rest: String) -> DesktopAction? {
+        guard let drawKind = DrawingSpec.Kind(rawValue: kind) else { return nil }
+
+        // card X,Y [width W] [color #RRGGBB] [id=NAME] [group=NAME] : TITLE | BODY (or just BODY)
+        if drawKind == .card {
+            let colonSplit = rest.split(separator: ":", maxSplits: 1)
+            guard colonSplit.count == 2 else { return nil }
+            let headerTokens = colonSplit[0].split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let first = headerTokens.first, let pt = parsePoint(first) else { return nil }
+            var colorHex = "#3B82F6"
+            var cardWidth: CGFloat = 320
+            var id = ""
+            var groupID: String?
+            var i = 1
+            while i < headerTokens.count {
+                let tok = headerTokens[i]
+                let lower = tok.lowercased()
+                if tok.hasPrefix("#") {
+                    colorHex = tok
+                } else if let named = namedColorHex(lower) {
+                    colorHex = named
+                } else if lower == "width", i + 1 < headerTokens.count, let w = Double(headerTokens[i + 1]) {
+                    cardWidth = CGFloat(max(160, min(720, w)))
+                    i += 1
+                } else if tok.hasPrefix("id=") {
+                    id = String(tok.dropFirst(3))
+                } else if tok.hasPrefix("group=") {
+                    groupID = String(tok.dropFirst(6))
+                } else if tok.hasPrefix("canvas=") {
+                    groupID = String(tok.dropFirst(7))
+                }
+                i += 1
+            }
+            let bodyRaw = String(colonSplit[1]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\n", with: "\n")
+            let parts = bodyRaw.split(separator: "|", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            let title = parts.count == 2 ? parts[0] : nil
+            let body = parts.count == 2 ? parts[1] : bodyRaw
+            return .draw(DrawingSpec(id: id, groupID: groupID, kind: .card, points: [pt], colorHex: colorHex, width: cardWidth, title: title, text: body))
+        }
+
+        if drawKind == .label {
+            // label X,Y [COLOR] [style STYLE] [emphasized] [id=NAME] [group=NAME] : TEXT
+            let colonSplit = rest.split(separator: ":", maxSplits: 1)
+            guard colonSplit.count == 2 else { return nil }
+            let headerTokens = colonSplit[0].split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let first = headerTokens.first, let pt = parsePoint(first) else { return nil }
+            var colorHex = "#FFFFFF"
+            var style: DrawingTextStyle = .headline
+            var emphasized = false
+            var id = ""
+            var groupID: String?
+            var i = 1
+            while i < headerTokens.count {
+                let tok = headerTokens[i]
+                let lower = tok.lowercased()
+                if tok.hasPrefix("#") {
+                    colorHex = tok
+                } else if let named = namedColorHex(lower) {
+                    colorHex = named
+                } else if lower == "style", i + 1 < headerTokens.count {
+                    style = DrawingTextStyle(rawValue: headerTokens[i + 1].lowercased()) ?? .headline
+                    i += 1
+                } else if lower == "emphasized" {
+                    emphasized = true
+                } else if tok.hasPrefix("id=") {
+                    id = String(tok.dropFirst(3))
+                } else if tok.hasPrefix("group=") {
+                    groupID = String(tok.dropFirst(6))
+                } else if tok.hasPrefix("canvas=") {
+                    groupID = String(tok.dropFirst(7))
+                }
+                i += 1
+            }
+            let text = String(colonSplit[1]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\n", with: "\n")
+            return .draw(DrawingSpec(id: id, groupID: groupID, kind: .label, points: [pt], colorHex: colorHex, text: text, textStyle: style, emphasized: emphasized))
+        }
+
+        // ink [pen|highlighter|eraser] [#RRGGBB] [size N] [id=NAME] [group=NAME] X1,Y1 X2,Y2 ...
+        if drawKind == .ink {
+            let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            var tool: DrawingSpec.InkTool = .pen
+            var colorHex = "#FF3B30"
+            var width: CGFloat = 5.0
+            var id = ""
+            var groupID: String?
+            var pts: [CGPoint] = []
+            var i = 0
+            while i < tokens.count {
+                let tok = tokens[i]
+                let lower = tok.lowercased()
+                if let pt = parsePoint(tok) {
+                    pts.append(pt)
+                } else if lower == "pen" || lower.hasPrefix("pen") {
+                    tool = .pen
+                } else if lower == "highlighter" || lower == "bg" || lower == "marker" {
+                    tool = .highlighter
+                    if width == 5.0 { width = 18.0 }
+                } else if lower == "eraser" || lower == "erase" {
+                    tool = .eraser
+                } else if tok.hasPrefix("#") {
+                    colorHex = tok
+                } else if let named = namedColorHex(lower) {
+                    colorHex = named
+                } else if (lower == "size" || lower == "width"), i + 1 < tokens.count, let w = Double(tokens[i + 1]) {
+                    width = CGFloat(max(1, min(80, w)))
+                    i += 1
+                } else if tok.hasPrefix("id=") {
+                    id = String(tok.dropFirst(3))
+                } else if tok.hasPrefix("group=") {
+                    groupID = String(tok.dropFirst(6))
+                } else if tok.hasPrefix("canvas=") {
+                    groupID = String(tok.dropFirst(7))
+                }
+                i += 1
+            }
+            guard pts.count >= 2 else { return nil }
+            return .draw(DrawingSpec(id: id, groupID: groupID, kind: .ink, points: pts, colorHex: colorHex, width: width, inkTool: tool))
+        }
+
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let geom = tokens.first else { return nil }
+        var colorHex = "#3B82F6"
+        var fillHex: String?
+        var strokeHex: String?
+        var width: CGFloat = 3.5
+        var cornerRadius: CGFloat = 12
+        var id = ""
+        var groupID: String?
+
+        var i = 1
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            if tok.hasPrefix("#") {
+                colorHex = tok
+            } else if let named = namedColorHex(lower) {
+                colorHex = named
+            } else if (lower == "fill" || lower == "tint"), i + 1 < tokens.count {
+                fillHex = namedColorHex(tokens[i + 1].lowercased()) ?? tokens[i + 1]
+                i += 1
+            } else if lower == "stroke", i + 1 < tokens.count {
+                strokeHex = namedColorHex(tokens[i + 1].lowercased()) ?? tokens[i + 1]
+                i += 1
+            } else if lower == "width", i + 1 < tokens.count, let w = Double(tokens[i + 1]) {
+                width = CGFloat(w)
+                i += 1
+            } else if lower == "radius", i + 1 < tokens.count, let r = Double(tokens[i + 1]) {
+                cornerRadius = CGFloat(max(0, r))
+                i += 1
+            } else if tok.hasPrefix("id=") {
+                id = String(tok.dropFirst(3))
+            } else if tok.hasPrefix("group=") {
+                groupID = String(tok.dropFirst(6))
+            } else if tok.hasPrefix("canvas=") {
+                groupID = String(tok.dropFirst(7))
+            }
+            i += 1
+        }
+
+        if drawKind == .circle {
+            let nums = geom.split(separator: ",").compactMap { Double($0) }
+            guard nums.count == 3 else { return nil }
+            return .draw(DrawingSpec(
+                id: id,
+                groupID: groupID,
+                kind: .circle,
+                points: [CGPoint(x: nums[0], y: nums[1])],
+                radius: CGFloat(nums[2]),
+                colorHex: colorHex,
+                fillHex: fillHex,
+                strokeHex: strokeHex,
+                width: width
+            ))
+        }
+
+        if drawKind == .arc {
+            let nums = geom.split(separator: ",").compactMap { Double($0) }
+            guard nums.count == 5 else { return nil }
+            return .draw(DrawingSpec(
+                id: id,
+                groupID: groupID,
+                kind: .arc,
+                points: [CGPoint(x: nums[0], y: nums[1])],
+                radius: CGFloat(nums[2]),
+                startAngle: CGFloat(nums[3]),
+                endAngle: CGFloat(nums[4]),
+                colorHex: colorHex,
+                strokeHex: strokeHex,
+                width: width
+            ))
+        }
+
+        if drawKind == .polyline {
+            let pts = tokens.compactMap { parsePoint($0) }
+            guard pts.count >= 2 else { return nil }
+            return .draw(DrawingSpec(id: id, groupID: groupID, kind: .polyline, points: pts, colorHex: colorHex, strokeHex: strokeHex, width: width))
+        }
+
+        // box / rect / fill / line / arrow / platter: X1,Y1,X2,Y2
+        let nums = geom.split(separator: ",").compactMap { Double($0) }
+        guard nums.count == 4 else { return nil }
+        return .draw(DrawingSpec(
+            id: id,
+            groupID: groupID,
+            kind: drawKind,
+            points: [CGPoint(x: nums[0], y: nums[1]), CGPoint(x: nums[2], y: nums[3])],
+            cornerRadius: cornerRadius,
+            colorHex: colorHex,
+            fillHex: fillHex,
+            strokeHex: strokeHex,
+            width: width
+        ))
+    }
+
+    private func namedColorHex(_ name: String) -> String? {
+        switch name {
+        case "red": return "#FF3B30"
+        case "orange": return "#FF9500"
+        case "yellow": return "#FFCC00"
+        case "green": return "#34C759"
+        case "mint": return "#00C7BE"
+        case "teal": return "#30B0C7"
+        case "cyan": return "#32ADE6"
+        case "blue": return "#007AFF"
+        case "indigo": return "#5856D6"
+        case "purple": return "#AF52DE"
+        case "pink": return "#FF2D55"
+        case "white": return "#FFFFFF"
+        case "black": return "#000000"
+        case "gray", "grey": return "#8E8E93"
+        default: return nil
+        }
+    }
+
+    /// edit_drawing ID_OR_GROUP [move +DX,-DY | to X,Y] [#COLOR|red|...] [fill #COLOR] [width N] [radius N] [group=NAME] [: TITLE | BODY]
+    private func parseEditDrawing(_ rest: String) -> DesktopAction? {
+        let colonSplit = rest.split(separator: ":", maxSplits: 1)
+        let header = String(colonSplit[0]).trimmingCharacters(in: .whitespaces)
+        let tokens = header.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let targetID = tokens.first, !targetID.isEmpty else { return nil }
+
+        var delta: CGVector?
+        var moveTo: CGPoint?
+        var colorHex: String?
+        var fillHex: String?
+        var width: CGFloat?
+        var radius: CGFloat?
+        var groupID: String?
+
+        var i = 1
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            if lower == "move", i + 1 < tokens.count, let pt = parsePoint(tokens[i + 1]) {
+                delta = CGVector(dx: pt.x, dy: pt.y)
+                i += 1
+            } else if lower == "to", i + 1 < tokens.count, let pt = parsePoint(tokens[i + 1]) {
+                moveTo = pt
+                i += 1
+            } else if tok.hasPrefix("#") {
+                colorHex = tok
+            } else if let named = namedColorHex(lower) {
+                colorHex = named
+            } else if (lower == "fill" || lower == "tint"), i + 1 < tokens.count {
+                fillHex = namedColorHex(tokens[i + 1].lowercased()) ?? tokens[i + 1]
+                i += 1
+            } else if (lower == "width" || lower == "size"), i + 1 < tokens.count, let w = Double(tokens[i + 1]) {
+                width = CGFloat(w)
+                i += 1
+            } else if lower == "radius", i + 1 < tokens.count, let r = Double(tokens[i + 1]) {
+                radius = CGFloat(r)
+                i += 1
+            } else if tok.hasPrefix("group=") {
+                groupID = String(tok.dropFirst(6))
+            } else if tok.hasPrefix("canvas=") {
+                groupID = String(tok.dropFirst(7))
+            }
+            i += 1
+        }
+
+        var title: String?
+        var text: String?
+        if colonSplit.count == 2 {
+            let bodyRaw = String(colonSplit[1]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\n", with: "\n")
+            let parts = bodyRaw.split(separator: "|", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2 {
+                title = parts[0]
+                text = parts[1]
+            } else {
+                text = bodyRaw
+            }
+        }
+
+        return .editDrawing(DrawingEdit(
+            targetID: targetID,
+            delta: delta,
+            moveTo: moveTo,
+            colorHex: colorHex,
+            fillHex: fillHex,
+            width: width,
+            radius: radius,
+            title: title,
+            text: text,
+            groupID: groupID
+        ))
+    }
+
+    /// expand_drawing ID [X,Y X2,Y2 ...] [X1,Y1,X2,Y2] [radius +N|N] [: APPENDED_TEXT]
+    private func parseExpandDrawing(_ rest: String) -> DesktopAction? {
+        let colonSplit = rest.split(separator: ":", maxSplits: 1)
+        let header = String(colonSplit[0]).trimmingCharacters(in: .whitespaces)
+        let tokens = header.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let targetID = tokens.first, !targetID.isEmpty else { return nil }
+
+        var appendPoints: [CGPoint] = []
+        var boundsPoints: [CGPoint] = []
+        var deltaRadius: CGFloat?
+        var newRadius: CGFloat?
+
+        var i = 1
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            if lower == "radius", i + 1 < tokens.count {
+                let raw = tokens[i + 1]
+                if raw.hasPrefix("+") || raw.hasPrefix("-"), let d = Double(raw) {
+                    deltaRadius = CGFloat(d)
+                } else if let r = Double(raw) {
+                    newRadius = CGFloat(r)
+                }
+                i += 1
+            } else if let pt = parsePoint(tok) {
+                appendPoints.append(pt)
+            } else {
+                let nums = tok.split(separator: ",").compactMap { Double($0) }
+                if nums.count == 4 {
+                    boundsPoints = [CGPoint(x: nums[0], y: nums[1]), CGPoint(x: nums[2], y: nums[3])]
+                }
+            }
+            i += 1
+        }
+
+        let appendText: String? = colonSplit.count == 2
+            ? String(colonSplit[1]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\n", with: "\n")
+            : nil
+
+        return .expandDrawing(DrawingExpand(
+            targetID: targetID,
+            appendPoints: appendPoints,
+            appendText: appendText,
+            deltaRadius: deltaRadius,
+            newRadius: newRadius,
+            boundsPoints: boundsPoints
+        ))
+    }
+
+    private func parseVFSRead(_ rest: String) -> DesktopAction? {
+        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let path = tokens.first, !path.isEmpty else { return nil }
+        var offset: Int?
+        var limit: Int?
+        var i = 1
+        while i < tokens.count {
+            let lower = tokens[i].lowercased()
+            if lower == "offset", i + 1 < tokens.count, let v = Int(tokens[i + 1]) {
+                offset = v
+                i += 1
+            } else if lower == "limit", i + 1 < tokens.count, let v = Int(tokens[i + 1]) {
+                limit = v
+                i += 1
+            }
+            i += 1
+        }
+        return .vfs(.read(path: unquote(path), offset: offset, limit: limit))
+    }
+
+    private func parseVFSWrite(_ rest: String, append: Bool) -> DesktopAction? {
+        let parts = rest.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2 else { return nil }
+        let path = String(parts[0])
+        let content = unquote(String(parts[1])).replacingOccurrences(of: "\\n", with: "\n")
+        return .vfs(append ? .append(path: path, content: content) : .write(path: path, content: content))
+    }
+
+    /// vfs_patch PATH OLD_TEXT => NEW_TEXT
+    private func parseVFSPatch(_ rest: String) -> DesktopAction? {
+        let parts = rest.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2 else { return nil }
+        let path = unquote(String(parts[0]))
+        let body = String(parts[1])
+        guard let range = body.range(of: "=>") else { return nil }
+        let find = unquote(String(body[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)).replacingOccurrences(of: "\\n", with: "\n")
+        let replace = unquote(String(body[range.upperBound...]).trimmingCharacters(in: .whitespaces)).replacingOccurrences(of: "\\n", with: "\n")
+        guard !find.isEmpty else { return nil }
+        return .vfs(.patch(path: path, find: find, replace: replace))
+    }
+
+    /// memorize [preferences|memory|apps/NAME] FACT
+    private func parseMemorize(_ rest: String) -> DesktopAction? {
+        let trimmed = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+        if parts.count == 2 {
+            let head = String(parts[0]).lowercased()
+            if head == "preferences" || head == "preferences.md" || head == "memory" || head == "memory.md" || head.hasPrefix("apps/") {
+                let fact = unquote(String(parts[1])).replacingOccurrences(of: "\\n", with: "\n")
+                return .vfs(.memorize(fact: fact, category: head))
+            }
+        }
+        return .vfs(.memorize(fact: unquote(trimmed).replacingOccurrences(of: "\\n", with: "\n"), category: nil))
+    }
+
+    /// Translates DeepSeek `<｜DSML｜ invoke ... />`, `<｜DSML｜ invoke name="X">ARG</｜DSML｜ parameter>`,
+    /// and even malformed unclosed-quote variants like `<｜DSML｜ invoke name="scroll -600 940,600</｜DSML｜ parameter>`
+    /// into native DesktopActions so DeepSeek models execute every command seamlessly!
+    private func parseDSMLOrXMLTag(_ line: String) -> DesktopAction? {
+        let normalized = line
+            .replacingOccurrences(of: "\u{FF5C}", with: "|")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        let lower = normalized.lowercased()
+
+        // Ignore container open/close tags like `<|DSML| calls>`, `</|DSML| calls>`, `</ calls>`
+        if lower.contains("calls>") || lower.contains("function_calls>") {
+            return nil
+        }
+
+        // Standalone closing invoke tag on its own line -> flush any buffered multi-line DSML invoke
+        if lower.hasPrefix("</") || lower.hasPrefix("< /") {
+            if lower.contains("invoke") {
+                defer {
+                    pendingDSMLInvokeName = nil
+                    pendingDSMLParams.removeAll()
+                }
+                if let name = pendingDSMLInvokeName {
+                    return buildActionFromDSML(name: name, params: pendingDSMLParams)
+                }
+            }
+            return nil
+        }
+
+        // Handle malformed unclosed-quote DeepSeek invoke lines like:
+        //   `<|DSML| invoke name="scroll -600 940,600</|DSML| parameter>`
+        //   `< invoke name="click 940,650/></ invoke>`
+        //   `<|DSML| invoke name="open_app Safari</|DSML| parameter>`
+        if lower.contains("invoke"), let nameRange = lower.range(of: "name=\"") {
+            let afterNameStart = normalized.index(normalized.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: nameRange.upperBound))
+            let tail = String(normalized[afterNameStart...])
+            let firstQuote = tail.firstIndex(of: "\"")
+            let firstAngle = tail.firstIndex(of: "<")
+            let isUnclosedNameWithCommand = (firstAngle != nil && (firstQuote == nil || firstAngle! < firstQuote!))
+            if isUnclosedNameWithCommand, let cut = firstAngle {
+                let rawCmd = String(tail[..<cut])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"/")))
+                if !rawCmd.isEmpty, let parsed = parseCompletedLine(rawCmd) {
+                    pendingDSMLInvokeName = nil
+                    pendingDSMLParams.removeAll()
+                    return parsed
+                }
+            }
+        }
+
+        let attrs = extractXMLAttributes(from: normalized)
+        let inner = extractXMLInnerText(from: normalized)
+        let isSelfClosing = normalized.hasSuffix("/>")
+
+        if lower.contains("invoke") {
+            guard let name = attrs["name"]?.lowercased() else { return nil }
+            var merged = attrs
+            if let inner, !inner.isEmpty {
+                merged["value"] = inner
+            }
+            // If self-closing OR already has a closing tag on the same line (e.g. `</|DSML| parameter>` or `</ invoke>`),
+            // execute immediately and clear pending state so the next `</ invoke>` line won't double-fire!
+            if isSelfClosing || lower.contains("</") || lower.contains("< /") {
+                pendingDSMLInvokeName = nil
+                pendingDSMLParams.removeAll()
+                return buildActionFromDSML(name: name, params: merged)
+            }
+            pendingDSMLInvokeName = name
+            pendingDSMLParams = merged
+            return nil
+        }
+
+        if lower.contains("parameter") {
+            guard let paramName = attrs["name"]?.lowercased() else { return nil }
+            if isSelfClosing, pendingDSMLInvokeName == nil {
+                return buildActionFromDSML(name: paramName, params: attrs)
+            }
+            if let val = inner ?? attrs["value"] {
+                pendingDSMLParams[paramName] = val
+            } else {
+                for (k, v) in attrs where k != "name" {
+                    pendingDSMLParams[k] = v
+                }
+            }
+            return nil
+        }
+
+        return nil
+    }
+
+    private func extractXMLAttributes(from s: String) -> [String: String] {
+        var out: [String: String] = [:]
+        let header: String
+        if let gt = s.firstIndex(of: ">") {
+            header = String(s[..<gt])
+        } else {
+            header = s
+        }
+        let pattern = #"([A-Za-z0-9_\-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return out }
+        let ns = header as NSString
+        for m in regex.matches(in: header, range: NSRange(location: 0, length: ns.length)) {
+            let key = ns.substring(with: m.range(at: 1)).lowercased()
+            let valRange = m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3)
+            if valRange.location != NSNotFound {
+                out[key] = ns.substring(with: valRange)
+            }
+        }
+        return out
+    }
+
+    private func extractXMLInnerText(from s: String) -> String? {
+        guard let gt = s.firstIndex(of: ">") else { return nil }
+        let after = s[s.index(after: gt)...]
+        // Look for closing tag `</` or `< /` from the END (so shell redirections like `2>/dev/null` don't truncate!)
+        let closeRange = after.range(of: "</", options: .backwards) ?? after.range(of: "< /", options: .backwards)
+        guard let closeRange else { return nil }
+        var inner = String(after[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip stray trailing `</` or `/>` artifacts (e.g. `https://...<​/</|DSML| parameter>`)
+        while inner.hasSuffix("/>") || inner.hasSuffix("</") || inner.hasSuffix("<") {
+            if inner.hasSuffix("/>") || inner.hasSuffix("</") {
+                inner.removeLast(2)
+            } else {
+                inner.removeLast()
+            }
+            inner = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return inner.isEmpty ? nil : inner
+    }
+
+    private func buildActionFromDSML(name: String, params: [String: String]) -> DesktopAction? {
+        // 1. If there is a positional inline value (DeepSeek's most common form:
+        //    `<|DSML| invoke name="click" string="false">945,438</|DSML| parameter>`),
+        //    delegate straight to our full line grammar parser so EVERY verb works identically!
+        if let val = params["value"], !val.isEmpty {
+            let reconstructed = "\(name) \(val)"
+            if let parsed = parseCompletedLine(reconstructed) {
+                return parsed
+            }
+        }
+
+        // 2. Otherwise handle named attribute form (`name="open_url" url="..."`, `name="click" x="100" y="200"`, etc.)
+        switch name {
+        case "open_url", "openurl":
+            if let url = params["url"] ?? params["href"], !url.isEmpty {
+                return .openURL(url)
+            }
+        case "open_app", "openapp", "launch":
+            if let app = params["app"] ?? params["app_name"] ?? params["target"], !app.isEmpty {
+                return .openApp(app)
+            }
+        case "wait", "sleep":
+            let msStr = params["ms"] ?? params["milliseconds"] ?? params["duration"] ?? "300"
+            let ms = Int(msStr) ?? 300
+            return name == "sleep" ? .sleep(milliseconds: max(0, ms)) : .wait(milliseconds: max(0, ms))
+        case "move":
+            if let x = params["x"].flatMap(Double.init), let y = params["y"].flatMap(Double.init) {
+                return .move(x: x, y: y, relative: false, speed: params["speed"].flatMap(Double.init))
+            }
+        case "click":
+            let btn = params["button"].flatMap { MouseButton(rawValue: $0.lowercased()) } ?? .left
+            let count = params["count"].flatMap(Int.init) ?? 1
+            let pt: CGPoint? = {
+                if let x = params["x"].flatMap(Double.init), let y = params["y"].flatMap(Double.init) {
+                    return CGPoint(x: x, y: y)
+                }
+                return nil
+            }()
+            return .click(button: btn, count: count, point: pt)
+        case "scroll":
+            let dy = params["dy"].flatMap(Int.init) ?? -300
+            let dx = params["dx"].flatMap(Int.init) ?? 0
+            let pt: CGPoint? = {
+                if let x = params["x"].flatMap(Double.init), let y = params["y"].flatMap(Double.init) {
+                    return CGPoint(x: x, y: y)
+                }
+                return nil
+            }()
+            return .scroll(dy: dy, dx: dx, point: pt)
+        case "text", "type":
+            if let t = params["text"] ?? params["content"] {
+                return .text(t)
+            }
+        case "press", "key":
+            if let k = params["keys"] ?? params["key"] {
+                return parsePress(k)
+            }
+        case "hotkey":
+            if let hk = params["hotkey"].flatMap({ SymbolicHotKey(rawValue: $0.lowercased()) }) {
+                return .hotkey(hk)
+            }
+        case "inspect":
+            return .inspect
+        case "status":
+            if let msg = params["message"] ?? params["text"] {
+                return .status(msg)
+            }
+        case "done", "finish":
+            let summary = (params["summary"] ?? params["answer"] ?? params["message"] ?? params["text"] ?? "")
+                .replacingOccurrences(of: "\\n", with: "\n")
+            return .done(summary: summary)
+        case "clear_annotations", "clear":
+            return .clearAnnotations
+        default:
+            break
+        }
+        return nil
+    }
+
+    private func parsePoint(_ token: String) -> CGPoint? {
+        let parts = token.split(separator: ",")
+        guard parts.count == 2,
+              let x = Double(parts[0]),
+              let y = Double(parts[1])
+        else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func unquote(_ s: String) -> String {
+        if s.count >= 2, (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+            return String(s.dropFirst().dropLast())
+        }
+        return s
+    }
+}

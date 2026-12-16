@@ -1,0 +1,608 @@
+import ActionDSL
+import AppKit
+import ApplicationServices
+@preconcurrency import Carbon
+import CoreGraphics
+import Foundation
+import IOKit.hidsystem
+
+/// Magic userData tag stamped onto every synthetic CGEvent posted by Use.
+/// Allows PhysicalInputMonitor to distinguish physical human input from AI input with 100% accuracy (matching Skydive).
+public enum SyntheticEventTag {
+    public static let magicUserData: Int64 = 0x5553_4553_4B59_4456 // "USESKYDV"
+}
+
+public final class TaggedEventSource: @unchecked Sendable {
+    public let source: CGEventSource?
+
+    public init() {
+        // Use .privateState so synthetic typing/clicks never collide with live HID hardware state or coalescing.
+        let src = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        if let src {
+            src.userData = SyntheticEventTag.magicUserData
+            src.localEventsSuppressionInterval = 0.0
+        }
+        self.source = src
+    }
+
+    public func stamp(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.magicUserData)
+    }
+}
+
+public enum InputExecutionError: Error, LocalizedError {
+    case accessibilityDenied
+    case interruptedByUser
+    case invalidKey(String)
+    case eventCreationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .accessibilityDenied: return "Accessibility permission is required to control mouse and keyboard."
+        case .interruptedByUser: return "Interrupted by physical user input."
+        case let .invalidKey(k): return "Unknown key: \(k)"
+        case .eventCreationFailed: return "macOS could not create the requested CGEvent."
+        }
+    }
+}
+
+/// High-precision, Skydive-style desktop executor:
+/// - Tagged synthetic CGEvents (`SyntheticEventTag.magicUserData`)
+/// - Logarithmic Fitts-calibrated cursor travel (`deliberate`, `balanced`, `fast`)
+/// - Smooth client-side straight-drag interpolation
+/// - Layout-independent Unicode typing at 0.25 ms inter-event delay (matching Skydive/Sky)
+/// - Supports live streaming text (`typeChunk`) as tokens decode from Cerebras
+public final class DesktopExecutor: @unchecked Sendable {
+    public var cursorSpeed: CursorSpeed = .balanced
+    public var textEventDelayMs: Double = 5.0
+    public var onCursorMoved: (@Sendable (CGPoint) -> Void)?
+    public var onClickRipple: (@Sendable (CGPoint, MouseButton) -> Void)?
+
+    private let eventSource = TaggedEventSource()
+    private let lock = NSLock()
+    private var heldMouseButton: MouseButton?
+    private var heldKeys: Set<CGKeyCode> = []
+    private var heldModifiers: CGEventFlags = []
+    private var lastClickLocation: CGPoint?
+    private var lastClickTime: Double = 0
+    private var lastClickCount: Int = 0
+    private var lastTextTypedTime: Double = 0
+
+    public init(cursorSpeed: CursorSpeed = .balanced, textEventDelayMs: Double = 5.0) {
+        self.cursorSpeed = cursorSpeed
+        self.textEventDelayMs = textEventDelayMs
+    }
+
+    public static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
+        let opts = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
+    public func currentPointerLocation() -> CGPoint {
+        CGEvent(source: nil)?.location ?? .zero
+    }
+
+    // MARK: - Pointer Motion (Fitts Logarithmic / Instant)
+
+    public func move(
+        to target: CGPoint,
+        explicitSpeed: Double? = nil,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws {
+        let start = currentPointerLocation()
+        let dx = target.x - start.x
+        let dy = target.y - start.y
+        let dist = hypot(dx, dy)
+
+        let duration = cursorSpeed.travelDuration(distancePoints: dist, explicitSpeed: explicitSpeed)
+        let activeDragButton = lock.withLock { heldMouseButton }
+
+        if duration <= 0.008 {
+            if isCancelled() { throw InputExecutionError.interruptedByUser }
+            try postMouseMove(to: target, dragging: activeDragButton)
+            onCursorMoved?(target)
+            return
+        }
+
+        // Smooth 120 Hz interpolated curve (ease-out cubic)
+        let steps = max(2, Int((duration * 120.0).rounded()))
+        let stepNs = UInt64((duration / Double(steps)) * 1_000_000_000)
+
+        for i in 1...steps {
+            if isCancelled() { throw InputExecutionError.interruptedByUser }
+            let t = Double(i) / Double(steps)
+            let eased = 1.0 - pow(1.0 - t, 3.0)
+            let pt = CGPoint(x: start.x + dx * eased, y: start.y + dy * eased)
+            try postMouseMove(to: pt, dragging: activeDragButton)
+            onCursorMoved?(pt)
+            if i < steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+            }
+        }
+    }
+
+    public func click(
+        button: MouseButton = .left,
+        count: Int = 1,
+        at point: CGPoint? = nil,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws {
+        if let point {
+            try await move(to: point, isCancelled: isCancelled)
+            // Brief settle so Electron/Safari/AppKit hover & tracking rects register before mouseDown
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        if isCancelled() { throw InputExecutionError.interruptedByUser }
+        let loc = point ?? currentPointerLocation()
+        CGWarpMouseCursorPosition(loc)
+
+        let (downType, upType, cgBtn) = mouseEventTypes(for: button)
+        let now = ProcessInfo.processInfo.systemUptime
+        let baseClickNum = lock.withLock { () -> Int in
+            let isNearLast = lastClickLocation.map { hypot($0.x - loc.x, $0.y - loc.y) < 5.0 } ?? false
+            return (count == 1 && isNearLast && (now - lastClickTime) < 0.35) ? (lastClickCount + 1) : 1
+        }
+
+        for clickIndex in 0..<max(1, count) {
+            if isCancelled() { throw InputExecutionError.interruptedByUser }
+            let clickState = Int64(count > 1 ? (clickIndex + 1) : baseClickNum)
+            guard let down = CGEvent(mouseEventSource: eventSource.source, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgBtn),
+                  let up = CGEvent(mouseEventSource: eventSource.source, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgBtn)
+            else { throw InputExecutionError.eventCreationFailed }
+
+            eventSource.stamp(down)
+            eventSource.stamp(up)
+            down.setIntegerValueField(.mouseEventClickState, value: clickState)
+            up.setIntegerValueField(.mouseEventClickState, value: clickState)
+
+            let mods = lock.withLock { heldModifiers }
+            if !mods.isEmpty {
+                down.flags = mods
+                up.flags = mods
+            }
+
+            down.post(tap: .cghidEventTap)
+            onClickRipple?(loc, button)
+            try? await Task.sleep(nanoseconds: 24_000_000)
+            up.post(tap: .cghidEventTap)
+            if clickIndex + 1 < count {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+
+        lock.withLock {
+            lastClickLocation = loc
+            lastClickTime = ProcessInfo.processInfo.systemUptime
+            lastClickCount = count > 1 ? count : baseClickNum
+        }
+    }
+
+    public func holdMouse(button: MouseButton = .left, at point: CGPoint? = nil) async throws {
+        if let point {
+            try await move(to: point)
+        }
+        let loc = point ?? currentPointerLocation()
+        let (downType, _, cgBtn) = mouseEventTypes(for: button)
+        guard let down = CGEvent(mouseEventSource: eventSource.source, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgBtn) else {
+            throw InputExecutionError.eventCreationFailed
+        }
+        eventSource.stamp(down)
+        down.post(tap: .cghidEventTap)
+        lock.withLock {
+            heldMouseButton = button
+        }
+    }
+
+    public func drag(
+        from start: CGPoint?,
+        to end: CGPoint,
+        button: MouseButton = .left,
+        speed: Double? = nil,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) async throws {
+        if let start {
+            try await move(to: start, isCancelled: isCancelled)
+        }
+        try await holdMouse(button: button)
+        // Ensure smooth drag interpolation even in fast mode (macOS apps drop drags that teleport in 1 event)
+        let dragSpeed = speed ?? (cursorSpeed == .fast ? 2600.0 : nil)
+        do {
+            try await move(to: end, explicitSpeed: dragSpeed, isCancelled: isCancelled)
+        } catch {
+            releaseAllHeldInputs()
+            throw error
+        }
+        releaseMouseButton()
+    }
+
+    public func scroll(dy: Int, dx: Int = 0, at point: CGPoint? = nil, isCancelled: @Sendable () -> Bool = { false }) async throws {
+        if let point {
+            try await move(to: point, isCancelled: isCancelled)
+        }
+        if isCancelled() { throw InputExecutionError.interruptedByUser }
+        guard let ev = CGEvent(
+            scrollWheelEvent2Source: eventSource.source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: Int32(dy),
+            wheel2: Int32(dx),
+            wheel3: 0
+        ) else { throw InputExecutionError.eventCreationFailed }
+        eventSource.stamp(ev)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Layout-Independent Unicode Typing (Terminal/Electron-Safe Pacing)
+
+    public func typeChunk(_ text: String, isCancelled: @Sendable () -> Bool = { false }) async throws {
+        guard !text.isEmpty else { return }
+        let delayNs = UInt64(max(0, textEventDelayMs) * 1_000_000)
+
+        for scalar in text.unicodeScalars {
+            if isCancelled() { throw InputExecutionError.interruptedByUser }
+            if scalar == "\n" {
+                try await press(keys: ["return"], isCancelled: isCancelled)
+                continue
+            }
+            if scalar == "\t" {
+                try await press(keys: ["tab"], isCancelled: isCancelled)
+                continue
+            }
+            let chStr = String(scalar)
+            let utf16 = Array(chStr.utf16)
+            // Resolve active layout virtualKey when unmodified (avoids repeating virtualKey=0 80x in a row,
+            // which macOS WindowServer/Terminal.app coalesces and drops!) while still setting exact Unicode string
+            // so German/QWERTZ/AZERTY/symbols/emoji always type the exact intended character.
+            let vk = KeyCodeMap.unmodifiedLayoutKeyCode(for: scalar) ?? 0
+            guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: vk, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: vk, keyDown: false)
+            else { throw InputExecutionError.eventCreationFailed }
+
+            eventSource.stamp(down)
+            eventSource.stamp(up)
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+            up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+
+            down.post(tap: .cgSessionEventTap)
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+            up.post(tap: .cgSessionEventTap)
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+
+            lock.withLock {
+                lastTextTypedTime = ProcessInfo.processInfo.systemUptime
+            }
+        }
+    }
+
+    // MARK: - Keyboard & Symbolic HotKeys
+
+    public func press(keys: [String], isCancelled: @Sendable () -> Bool = { false }) async throws {
+        if isCancelled() { throw InputExecutionError.interruptedByUser }
+        // Brief drain pause if pressing a key (e.g. Return) right after streaming text so Terminal/apps flush the last char first
+        let sinceTyped = ProcessInfo.processInfo.systemUptime - lock.withLock { lastTextTypedTime }
+        if sinceTyped < 0.035 {
+            let waitNs = UInt64((0.035 - sinceTyped) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: waitNs)
+        }
+        if isCancelled() { throw InputExecutionError.interruptedByUser }
+
+        var modFlags: CGEventFlags = []
+        var primaryKey: CGKeyCode?
+
+        for key in keys {
+            let lower = key.lowercased()
+            if let flag = modifierFlag(for: lower) {
+                modFlags.insert(flag)
+            } else if let code = KeyCodeMap.keyCode(for: lower) {
+                primaryKey = code
+            } else {
+                throw InputExecutionError.invalidKey(key)
+            }
+        }
+
+        if let code = primaryKey {
+            guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: false)
+            else { throw InputExecutionError.eventCreationFailed }
+            eventSource.stamp(down)
+            eventSource.stamp(up)
+            down.flags = modFlags
+            up.flags = modFlags
+            down.post(tap: .cgSessionEventTap)
+            try? await Task.sleep(nanoseconds: 14_000_000)
+            up.post(tap: .cgSessionEventTap)
+        } else if !modFlags.isEmpty, let firstMod = keys.first, let modCode = KeyCodeMap.keyCode(for: firstMod.lowercased()) {
+            guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: modCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: modCode, keyDown: false)
+            else { throw InputExecutionError.eventCreationFailed }
+            eventSource.stamp(down)
+            eventSource.stamp(up)
+            down.flags = modFlags
+            down.post(tap: .cgSessionEventTap)
+            try? await Task.sleep(nanoseconds: 14_000_000)
+            up.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    public func holdKey(_ key: String) throws {
+        let lower = key.lowercased()
+        if let flag = modifierFlag(for: lower) {
+            lock.lock()
+            heldModifiers.insert(flag)
+            lock.unlock()
+        }
+        guard let code = KeyCodeMap.keyCode(for: lower),
+              let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: true)
+        else { throw InputExecutionError.invalidKey(key) }
+        eventSource.stamp(down)
+        down.post(tap: .cghidEventTap)
+        lock.lock()
+        heldKeys.insert(code)
+        lock.unlock()
+    }
+
+    public func performSymbolicHotKey(_ hotkey: SymbolicHotKey, isCancelled: @Sendable () -> Bool = { false }) async throws {
+        let keys: [String]
+        switch hotkey {
+        case .spotlight: keys = ["cmd", "space"]
+        case .spotlightWindow: keys = ["cmd", "opt", "space"]
+        case .missionControl: keys = ["ctrl", "up"]
+        case .applicationWindows: keys = ["ctrl", "down"]
+        case .showDesktop: keys = ["f11"]
+        case .spaceLeft: keys = ["ctrl", "left"]
+        case .spaceRight: keys = ["ctrl", "right"]
+        case .focusMenuBar: keys = ["ctrl", "f2"]
+        case .focusDock: keys = ["ctrl", "f3"]
+        case .focusNextWindow: keys = ["cmd", "`"]
+        case .focusToolbar: keys = ["ctrl", "f5"]
+        case .focusStatusItems: keys = ["ctrl", "f8"]
+        case .toggleDockAutohide: keys = ["cmd", "opt", "d"]
+        case .screenshot: keys = ["cmd", "shift", "3"]
+        case .screenshotToClipboard: keys = ["cmd", "ctrl", "shift", "3"]
+        case .screenshotRegion: keys = ["cmd", "shift", "4"]
+        case .screenshotRegionToClipboard: keys = ["cmd", "ctrl", "shift", "4"]
+        case .characterViewer: keys = ["cmd", "ctrl", "space"]
+        case .lookUpWord: keys = ["cmd", "ctrl", "d"]
+        case .previousInputSource: keys = ["ctrl", "space"]
+        case .nextInputSource: keys = ["ctrl", "opt", "space"]
+        case .help: keys = ["cmd", "shift", "/"]
+        }
+        try await press(keys: keys, isCancelled: isCancelled)
+    }
+
+    /// Immediately releases all synthetic held mouse buttons and keyboard keys (called on human interruption or stop).
+    public func releaseAllHeldInputs() {
+        releaseMouseButton()
+        lock.lock()
+        let keysToRelease = heldKeys
+        heldKeys.removeAll()
+        heldModifiers = []
+        lock.unlock()
+
+        for code in keysToRelease {
+            if let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: false) {
+                eventSource.stamp(up)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func releaseMouseButton() {
+        lock.lock()
+        let btn = heldMouseButton
+        heldMouseButton = nil
+        lock.unlock()
+
+        guard let btn else { return }
+        let loc = currentPointerLocation()
+        let (_, upType, cgBtn) = mouseEventTypes(for: btn)
+        if let up = CGEvent(mouseEventSource: eventSource.source, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgBtn) {
+            eventSource.stamp(up)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postMouseMove(to point: CGPoint, dragging: MouseButton?) throws {
+        let evType: CGEventType
+        let cgBtn: CGMouseButton
+        if let dragging {
+            switch dragging {
+            case .left: evType = .leftMouseDragged; cgBtn = .left
+            case .right: evType = .rightMouseDragged; cgBtn = .right
+            case .middle: evType = .otherMouseDragged; cgBtn = .center
+            }
+        } else {
+            evType = .mouseMoved
+            cgBtn = .left
+        }
+        guard let ev = CGEvent(mouseEventSource: eventSource.source, mouseType: evType, mouseCursorPosition: point, mouseButton: cgBtn) else {
+            throw InputExecutionError.eventCreationFailed
+        }
+        eventSource.stamp(ev)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func mouseEventTypes(for button: MouseButton) -> (CGEventType, CGEventType, CGMouseButton) {
+        switch button {
+        case .left: return (.leftMouseDown, .leftMouseUp, .left)
+        case .right: return (.rightMouseDown, .rightMouseUp, .right)
+        case .middle: return (.otherMouseDown, .otherMouseUp, .center)
+        }
+    }
+
+    private func modifierFlag(for name: String) -> CGEventFlags? {
+        switch name {
+        case "cmd", "command", "meta", "super": return .maskCommand
+        case "ctrl", "control": return .maskControl
+        case "opt", "option", "alt": return .maskAlternate
+        case "shift": return .maskShift
+        case "fn", "function": return .maskSecondaryFn
+        default: return nil
+        }
+    }
+}
+
+// MARK: - macOS Virtual KeyCode Mapping (Layout-Aware via TIS + UCKeyTranslate)
+
+public enum KeyCodeMap {
+    private final class LayoutCache: @unchecked Sendable {
+        static let shared = LayoutCache()
+        private let lock = NSLock()
+        private var table: [UInt32: CGKeyCode]?
+
+        func lookup(_ scalar: UnicodeScalar) -> CGKeyCode? {
+            let cached: [UInt32: CGKeyCode]? = lock.withLock { table }
+            if let cached {
+                return cached[scalar.value]
+            }
+            let built: [UInt32: CGKeyCode]
+            if Thread.isMainThread {
+                built = Self.buildTableOnMainThread()
+            } else {
+                built = DispatchQueue.main.sync { Self.buildTableOnMainThread() }
+            }
+            lock.withLock {
+                if table == nil { table = built }
+            }
+            return built[scalar.value]
+        }
+
+        private static func buildTableOnMainThread() -> [UInt32: CGKeyCode] {
+            var map: [UInt32: CGKeyCode] = [32: 49] // space
+            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+            else {
+                return map
+            }
+            let data = Unmanaged<CFData>.fromOpaque(rawPtr).takeUnretainedValue() as Data
+            data.withUnsafeBytes { rawBuf in
+                guard let layoutPtr = rawBuf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return }
+                let kbdType = UInt32(LMGetKbdType())
+                for code in 0..<128 {
+                    var deadKeyState: UInt32 = 0
+                    var chars = [UniChar](repeating: 0, count: 4)
+                    var length = 0
+                    let status = UCKeyTranslate(
+                        layoutPtr,
+                        UInt16(code),
+                        UInt16(kUCKeyActionDown),
+                        0,
+                        kbdType,
+                        OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                        &deadKeyState,
+                        chars.count,
+                        &length,
+                        &chars
+                    )
+                    if status == noErr, length == 1, let s = UnicodeScalar(chars[0]), s.value < 128 {
+                        if map[s.value] == nil {
+                            map[s.value] = CGKeyCode(code)
+                        }
+                    }
+                }
+            }
+            return map
+        }
+    }
+
+    /// O(1) cached active keyboard layout virtual keyCode lookup (safe on any thread; supports German QWERTZ, US QWERTY, AZERTY, etc.).
+    public static func unmodifiedLayoutKeyCode(for scalar: UnicodeScalar) -> CGKeyCode? {
+        guard scalar.value < 128 else { return nil }
+        return LayoutCache.shared.lookup(scalar)
+    }
+
+    public static func keyCode(for name: String) -> CGKeyCode? {
+        let lower = name.lowercased()
+        // For single-character keys (like "z", "y", "-", "/"), resolve via active macOS keyboard layout first
+        // so Cmd+Z / Cmd+Y / Cmd+- work accurately on German QWERTZ and all international keyboards!
+        if lower.unicodeScalars.count == 1, let scalar = lower.unicodeScalars.first,
+           let layoutCode = unmodifiedLayoutKeyCode(for: scalar)
+        {
+            return layoutCode
+        }
+        switch lower {
+        case "a": return 0
+        case "s": return 1
+        case "d": return 2
+        case "f": return 3
+        case "h": return 4
+        case "g": return 5
+        case "z": return 6
+        case "x": return 7
+        case "c": return 8
+        case "v": return 9
+        case "b": return 11
+        case "q": return 12
+        case "w": return 13
+        case "e": return 14
+        case "r": return 15
+        case "y": return 16
+        case "t": return 17
+        case "1": return 18
+        case "2": return 19
+        case "3": return 20
+        case "4": return 21
+        case "6": return 22
+        case "5": return 23
+        case "=", "equal", "plus": return 24
+        case "9": return 25
+        case "7": return 26
+        case "-", "minus": return 27
+        case "8": return 28
+        case "0": return 29
+        case "]": return 30
+        case "o": return 31
+        case "u": return 32
+        case "[": return 33
+        case "i": return 34
+        case "p": return 35
+        case "return", "enter": return 36
+        case "l": return 37
+        case "j": return 38
+        case "'", "quote": return 39
+        case "k": return 40
+        case ";", "semicolon": return 41
+        case "\\", "backslash": return 42
+        case ",", "comma": return 43
+        case "/", "slash": return 44
+        case "n": return 45
+        case "m": return 46
+        case ".", "period": return 47
+        case "tab": return 48
+        case "space": return 49
+        case "`", "grave", "backtick": return 50
+        case "delete", "backspace": return 51
+        case "escape", "esc": return 53
+        case "cmd", "command": return 55
+        case "shift": return 56
+        case "capslock": return 57
+        case "opt", "option", "alt": return 58
+        case "ctrl", "control": return 59
+        case "fn": return 63
+        case "f1": return 122
+        case "f2": return 120
+        case "f3": return 99
+        case "f4": return 118
+        case "f5": return 96
+        case "f6": return 97
+        case "f7": return 98
+        case "f8": return 100
+        case "f9": return 101
+        case "f10": return 109
+        case "f11": return 103
+        case "f12": return 111
+        case "home": return 115
+        case "pageup", "page_up": return 116
+        case "forwarddelete", "forward_delete": return 117
+        case "end": return 119
+        case "pagedown", "page_down": return 121
+        case "left": return 123
+        case "right": return 124
+        case "down": return 125
+        case "up": return 126
+        default: return nil
+        }
+    }
+}

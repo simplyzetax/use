@@ -1,0 +1,553 @@
+import ActionDSL
+import AppKit
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Foundation
+import ImageIO
+import Metal
+@preconcurrency import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+public struct CapturedFrame: Sendable {
+    public let jpegData: Data
+    public let base64JPEG: String
+    public let pictureSize: CGSize
+    public let transform: CoordinateTransform
+    public let capturedAt: Date
+    public let monotonicSeconds: Double
+    public let captureMs: Double
+    public let encodeMs: Double
+    public let tileDiffScore: Double
+    public let cursorPicturePoint: CGPoint?
+    public let displaySummary: String
+
+    public init(
+        jpegData: Data,
+        pictureSize: CGSize,
+        transform: CoordinateTransform,
+        capturedAt: Date,
+        monotonicSeconds: Double,
+        captureMs: Double,
+        encodeMs: Double,
+        tileDiffScore: Double,
+        cursorPicturePoint: CGPoint?,
+        displaySummary: String
+    ) {
+        self.jpegData = jpegData
+        self.base64JPEG = jpegData.base64EncodedString()
+        self.pictureSize = pictureSize
+        self.transform = transform
+        self.capturedAt = capturedAt
+        self.monotonicSeconds = monotonicSeconds
+        self.captureMs = captureMs
+        self.encodeMs = encodeMs
+        self.tileDiffScore = tileDiffScore
+        self.cursorPicturePoint = cursorPicturePoint
+        self.displaySummary = displaySummary
+    }
+}
+
+public enum CaptureError: Error, LocalizedError {
+    case noDisplaysAvailable
+    case permissionDenied
+    case captureFailed(String)
+    case encodingFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .noDisplaysAvailable: return "No macOS displays are available for capture."
+        case .permissionDenied: return "Screen Recording permission is required. Enable it in System Settings → Privacy & Security → Screen Recording."
+        case let .captureFailed(msg): return "Screen capture failed: \(msg)"
+        case .encodingFailed: return "Failed to encode captured screen to JPEG."
+        }
+    }
+}
+
+/// Fast, Skydive-inspired ScreenCaptureKit manager:
+/// - Keeps a live SCStream warm for the active display (sub-15ms capture on demand)
+/// - Excludes our own app's floating overlays via SCContentFilter
+/// - Supports multi-monitor single-frame compositing (main view + thumbnail strip + red cursor border)
+/// - Hardware-accelerated Metal/CoreImage scaling + JPEG encoding + fast tile-diff settle detection
+public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStreamOutput, SCStreamDelegate {
+    public struct Configuration: Sendable {
+        public var maxLongEdge: CGFloat = 1280
+        public var jpegQuality: CGFloat = 0.80
+        public var includeOwnUI: Bool = false
+        public var compositeCursor: Bool = true
+        public var streamFPS: Int = 15
+
+        public init(
+            maxLongEdge: CGFloat = 1280,
+            jpegQuality: CGFloat = 0.80,
+            includeOwnUI: Bool = false,
+            compositeCursor: Bool = true,
+            streamFPS: Int = 15
+        ) {
+            self.maxLongEdge = maxLongEdge
+            self.jpegQuality = jpegQuality
+            self.includeOwnUI = includeOwnUI
+            self.compositeCursor = compositeCursor
+            self.streamFPS = streamFPS
+        }
+    }
+
+    public var configuration: Configuration
+    private let ciContext: CIContext
+    private let sampleQueue = DispatchQueue(label: "ai.use.capture.samples", qos: .userInteractive)
+    private let lock = NSLock()
+
+    private var activeStream: SCStream?
+    private var activeDisplayID: CGDirectDisplayID?
+    private var peekedDisplayID: CGDirectDisplayID?
+    private var latestPixelBuffer: CVPixelBuffer?
+    private var latestSampleTime: Double = 0
+    private var lastLumaGrid: [UInt8]?
+    private var thumbnailCache: [CGDirectDisplayID: (image: CGImage, timestamp: Double)] = [:]
+
+    public init(configuration: Configuration = Configuration()) {
+        self.configuration = configuration
+        if let device = MTLCreateSystemDefaultDevice() {
+            self.ciContext = CIContext(mtlDevice: device, options: [
+                .cacheIntermediates: false,
+                .useSoftwareRenderer: false,
+            ])
+        } else {
+            self.ciContext = CIContext(options: [.cacheIntermediates: false])
+        }
+        super.init()
+    }
+
+    public static func hasScreenRecordingPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    public static func requestScreenRecordingPermission() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    /// Set which monitor the model is currently peeking at (multi-monitor thumbnail click).
+    public func peekDisplay(_ displayID: CGDirectDisplayID?) {
+        lock.lock()
+        peekedDisplayID = displayID
+        lock.unlock()
+    }
+
+    /// Starts (or switches) the warm ScreenCaptureKit stream on the target display.
+    public func ensureWarmStream(for targetDisplayID: CGDirectDisplayID? = nil) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard !content.displays.isEmpty else { throw CaptureError.noDisplaysAvailable }
+
+        let desiredID = targetDisplayID ?? currentTargetDisplayID(from: content.displays)
+        let alreadyRunning = lock.withLock { activeStream != nil && activeDisplayID == desiredID }
+        if alreadyRunning { return }
+
+        await stopStream()
+
+        guard let scDisplay = content.displays.first(where: { $0.displayID == desiredID }) ?? content.displays.first else {
+            throw CaptureError.noDisplaysAvailable
+        }
+
+        let excludedApps: [SCRunningApplication]
+        if configuration.includeOwnUI {
+            excludedApps = []
+        } else {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            excludedApps = content.applications.filter { $0.processID == myPID }
+        }
+
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        let streamConfig = SCStreamConfiguration()
+        let scaled = scaledDimensions(width: CGFloat(scDisplay.width), height: CGFloat(scDisplay.height), maxLongEdge: configuration.maxLongEdge)
+        streamConfig.width = Int(scaled.width)
+        streamConfig.height = Int(scaled.height)
+        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, configuration.streamFPS)))
+        streamConfig.queueDepth = 3
+        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.showsCursor = configuration.compositeCursor
+
+        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        try await stream.startCapture()
+
+        lock.withLock {
+            activeStream = stream
+            activeDisplayID = scDisplay.displayID
+            latestPixelBuffer = nil
+        }
+    }
+
+    public func stopStream() async {
+        let stream = lock.withLock { () -> SCStream? in
+            let s = activeStream
+            activeStream = nil
+            activeDisplayID = nil
+            latestPixelBuffer = nil
+            return s
+        }
+
+        if let stream {
+            try? await stream.stopCapture()
+        }
+    }
+
+    // MARK: - SCStreamOutput
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        latestPixelBuffer = pb
+        latestSampleTime = now
+        lock.unlock()
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        activeStream = nil
+        activeDisplayID = nil
+        lock.unlock()
+    }
+
+    // MARK: - Wait for UI Settle (GPU Tile-Diff)
+
+    /// Waits briefly after an action until screen pixels either change & stabilize or timeout expires.
+    public func waitForUISettle(minWaitMs: Int = 70, maxWaitMs: Int = 350, stableThreshold: Double = 0.004) async {
+        let start = ProcessInfo.processInfo.systemUptime
+        try? await Task.sleep(nanoseconds: UInt64(minWaitMs) * 1_000_000)
+
+        var prevGrid = currentBufferLumaGrid()
+        var sawChange = false
+        while (ProcessInfo.processInfo.systemUptime - start) * 1000 < Double(maxWaitMs) {
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            let nextGrid = currentBufferLumaGrid()
+            if let a = prevGrid, let b = nextGrid {
+                let diff = gridDiff(a, b)
+                if diff > stableThreshold {
+                    sawChange = true
+                } else if sawChange {
+                    // Screen changed and has now stabilized!
+                    return
+                }
+            }
+            prevGrid = nextGrid
+        }
+    }
+
+    // MARK: - Capture Frame (Sub-15 ms hot path)
+
+    public func captureFrame() async throws -> CapturedFrame {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard !content.displays.isEmpty else { throw CaptureError.noDisplaysAvailable }
+
+        let mousePoint = currentMouseDesktopPoint()
+        let mouseDisplayID = displayID(containing: mousePoint, in: content.displays) ?? content.displays[0].displayID
+
+        let targetID = lock.withLock { peekedDisplayID ?? mouseDisplayID }
+
+        try await ensureWarmStream(for: targetID)
+
+        // Wait up to 180ms for first warm buffer if stream just started
+        var buffer: CVPixelBuffer?
+        for _ in 0..<18 {
+            buffer = lock.withLock { latestPixelBuffer }
+            if buffer != nil { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let mainCGImage: CGImage
+        if let pb = buffer {
+            let ciImg = CIImage(cvPixelBuffer: pb)
+            guard let cg = ciContext.createCGImage(ciImg, from: ciImg.extent) else {
+                throw CaptureError.captureFailed("Failed to materialize CVPixelBuffer.")
+            }
+            mainCGImage = cg
+        } else {
+            // Direct single-frame fallback via SCScreenshotManager
+            guard let scDisplay = content.displays.first(where: { $0.displayID == targetID }) ?? content.displays.first else {
+                throw CaptureError.noDisplaysAvailable
+            }
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let excludedApps = configuration.includeOwnUI ? [] : content.applications.filter { $0.processID == myPID }
+            let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let cfg = SCStreamConfiguration()
+            let scaled = scaledDimensions(width: CGFloat(scDisplay.width), height: CGFloat(scDisplay.height), maxLongEdge: configuration.maxLongEdge)
+            cfg.width = Int(scaled.width)
+            cfg.height = Int(scaled.height)
+            cfg.showsCursor = configuration.compositeCursor
+            mainCGImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        }
+
+        let tCaptured = ProcessInfo.processInfo.systemUptime
+
+        // Single display vs multi-monitor composite canvas
+        let targetDisplay = content.displays.first(where: { $0.displayID == targetID }) ?? content.displays[0]
+        let finalImage: CGImage
+        let transform: CoordinateTransform
+        let displaySummary: String
+
+        if content.displays.count == 1 {
+            finalImage = mainCGImage
+            let picSize = CGSize(width: mainCGImage.width, height: mainCGImage.height)
+            let bounds = CGDisplayBounds(targetDisplay.displayID)
+            let region = DisplayRegion(
+                displayID: targetDisplay.displayID,
+                desktopBounds: bounds,
+                pictureRect: CGRect(origin: .zero, size: picSize),
+                isPrimaryView: true,
+                isMouseDisplay: true
+            )
+            transform = CoordinateTransform(pictureSize: picSize, regions: [region], primaryRegion: region)
+            displaySummary = "Display \(targetDisplay.displayID) (\(Int(bounds.width))x\(Int(bounds.height)) pts -> \(Int(picSize.width))x\(Int(picSize.height)) px)"
+        } else {
+            let composited = await compositeMultiMonitor(
+                mainImage: mainCGImage,
+                primaryDisplay: targetDisplay,
+                allDisplays: content.displays,
+                mouseDisplayID: mouseDisplayID,
+                excludedApps: configuration.includeOwnUI ? [] : content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+            )
+            finalImage = composited.image
+            transform = composited.transform
+            displaySummary = composited.summary
+        }
+
+        // Compute fast 16x16 luma tile-diff score
+        let newGrid = computeLumaGrid(from: finalImage)
+        let diffScore = lock.withLock { () -> Double in
+            let score = lastLumaGrid.map { gridDiff($0, newGrid) } ?? 1.0
+            lastLumaGrid = newGrid
+            return score
+        }
+
+        // Encode JPEG via ImageIO
+        guard let jpegData = encodeJPEG(finalImage, quality: configuration.jpegQuality) else {
+            throw CaptureError.encodingFailed
+        }
+        let tEncoded = ProcessInfo.processInfo.systemUptime
+
+        let cursorPicPt = transform.toPicturePoint(desktopPoint: mousePoint)
+
+        return CapturedFrame(
+            jpegData: jpegData,
+            pictureSize: transform.pictureSize,
+            transform: transform,
+            capturedAt: Date(),
+            monotonicSeconds: tCaptured,
+            captureMs: (tCaptured - t0) * 1000.0,
+            encodeMs: (tEncoded - tCaptured) * 1000.0,
+            tileDiffScore: diffScore,
+            cursorPicturePoint: cursorPicPt,
+            displaySummary: displaySummary
+        )
+    }
+
+    // MARK: - Multi-Monitor Compositing (Skydive-style Main View + Thumbnail Strip)
+
+    private func compositeMultiMonitor(
+        mainImage: CGImage,
+        primaryDisplay: SCDisplay,
+        allDisplays: [SCDisplay],
+        mouseDisplayID: CGDirectDisplayID,
+        excludedApps: [SCRunningApplication]
+    ) async -> (image: CGImage, transform: CoordinateTransform, summary: String) {
+        let mainW = CGFloat(mainImage.width)
+        let mainH = CGFloat(mainImage.height)
+        let stripH: CGFloat = 128
+        let padding: CGFloat = 10
+        let totalW = mainW
+        let totalH = mainH + stripH + padding
+
+        let now = ProcessInfo.processInfo.systemUptime
+        // Refresh stale secondary thumbnails (>4s old)
+        for disp in allDisplays {
+            if disp.displayID == primaryDisplay.displayID {
+                lock.withLock { thumbnailCache[disp.displayID] = (mainImage, now) }
+                continue
+            }
+            let cached = lock.withLock { thumbnailCache[disp.displayID] }
+            if cached == nil || (now - (cached?.timestamp ?? 0)) > 4.0 {
+                let filter = SCContentFilter(display: disp, excludingApplications: excludedApps, exceptingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = 240
+                cfg.height = max(120, Int(240.0 * CGFloat(disp.height) / max(1, CGFloat(disp.width))))
+                if let thumb = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
+                    lock.withLock { thumbnailCache[disp.displayID] = (thumb, now) }
+                }
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: Int(totalW),
+            height: Int(totalH),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            let bounds = CGDisplayBounds(primaryDisplay.displayID)
+            let region = DisplayRegion(displayID: primaryDisplay.displayID, desktopBounds: bounds, pictureRect: CGRect(x: 0, y: 0, width: mainW, height: mainH), isPrimaryView: true, isMouseDisplay: primaryDisplay.displayID == mouseDisplayID)
+            return (mainImage, CoordinateTransform(pictureSize: CGSize(width: mainW, height: mainH), regions: [region], primaryRegion: region), "Display \(primaryDisplay.displayID)")
+        }
+
+        // Dark canvas backdrop
+        ctx.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        // Note: CGContext origin is bottom-left; picture coordinates are top-left!
+        // Draw main view at top (y = stripH + padding in CGContext coords)
+        ctx.draw(mainImage, in: CGRect(x: 0, y: stripH + padding, width: mainW, height: mainH))
+
+        let primaryBounds = CGDisplayBounds(primaryDisplay.displayID)
+        let primaryRegion = DisplayRegion(
+            displayID: primaryDisplay.displayID,
+            desktopBounds: primaryBounds,
+            pictureRect: CGRect(x: 0, y: 0, width: mainW, height: mainH),
+            isPrimaryView: true,
+            isMouseDisplay: primaryDisplay.displayID == mouseDisplayID
+        )
+        var regions: [DisplayRegion] = [primaryRegion]
+
+        // Draw thumbnail strip at bottom (y = padding..stripH in CGContext, top-left picture y = mainH + padding)
+        let thumbMaxW = min(220.0, (totalW - padding * CGFloat(allDisplays.count + 1)) / CGFloat(allDisplays.count))
+        var cursorX = padding
+        var summaryParts: [String] = []
+
+        for disp in allDisplays {
+            let bounds = CGDisplayBounds(disp.displayID)
+            let aspect = CGFloat(disp.width) / max(1, CGFloat(disp.height))
+            let drawH = min(stripH - 12, thumbMaxW / max(0.2, aspect))
+            let drawW = drawH * aspect
+            let cgRect = CGRect(x: cursorX, y: (stripH - drawH) / 2.0, width: drawW, height: drawH)
+            // Top-left picture rect corresponding to cgRect
+            let picRect = CGRect(x: cgRect.minX, y: totalH - cgRect.maxY, width: cgRect.width, height: cgRect.height)
+
+            let thumbImg = lock.withLock { thumbnailCache[disp.displayID]?.image }
+
+            if let thumbImg {
+                ctx.draw(thumbImg, in: cgRect)
+            } else {
+                ctx.setFillColor(CGColor(gray: 0.25, alpha: 1.0))
+                ctx.fill(cgRect)
+            }
+
+            // Red border marks mouse's display (matching Skydive), blue border marks peeked display
+            if disp.displayID == mouseDisplayID {
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0))
+                ctx.setLineWidth(4.0)
+                ctx.stroke(cgRect.insetBy(dx: -2, dy: -2))
+            } else if disp.displayID == primaryDisplay.displayID {
+                ctx.setStrokeColor(CGColor(red: 0.25, green: 0.55, blue: 1.0, alpha: 1.0))
+                ctx.setLineWidth(3.0)
+                ctx.stroke(cgRect.insetBy(dx: -1.5, dy: -1.5))
+            }
+
+            regions.append(DisplayRegion(
+                displayID: disp.displayID,
+                desktopBounds: bounds,
+                pictureRect: picRect,
+                isPrimaryView: false,
+                isMouseDisplay: disp.displayID == mouseDisplayID
+            ))
+            summaryParts.append("id=\(disp.displayID)(\(Int(bounds.minX)),\(Int(bounds.minY)),\(Int(bounds.maxX)),\(Int(bounds.maxY)))")
+            cursorX += drawW + padding
+        }
+
+        let composed = ctx.makeImage() ?? mainImage
+        let transform = CoordinateTransform(pictureSize: CGSize(width: totalW, height: totalH), regions: regions, primaryRegion: primaryRegion)
+        let summary = "Multi-display (\(allDisplays.count)): active=\(primaryDisplay.displayID), mouse=\(mouseDisplayID). Thumbnails: \(summaryParts.joined(separator: ", "))"
+        return (composed, transform, summary)
+    }
+
+    // MARK: - Helpers
+
+    private func currentTargetDisplayID(from displays: [SCDisplay]) -> CGDirectDisplayID {
+        lock.lock()
+        let peek = peekedDisplayID
+        lock.unlock()
+        if let peek, displays.contains(where: { $0.displayID == peek }) {
+            return peek
+        }
+        let mousePt = currentMouseDesktopPoint()
+        return displayID(containing: mousePt, in: displays) ?? displays[0].displayID
+    }
+
+    private func currentMouseDesktopPoint() -> CGPoint {
+        CGEvent(source: nil)?.location ?? .zero
+    }
+
+    private func displayID(containing point: CGPoint, in displays: [SCDisplay]) -> CGDirectDisplayID? {
+        for d in displays {
+            if CGDisplayBounds(d.displayID).contains(point) {
+                return d.displayID
+            }
+        }
+        return displays.first?.displayID
+    }
+
+    private func scaledDimensions(width: CGFloat, height: CGFloat, maxLongEdge: CGFloat) -> CGSize {
+        let longEdge = max(width, height)
+        if longEdge <= maxLongEdge { return CGSize(width: width, height: height) }
+        let scale = maxLongEdge / longEdge
+        // Even dimensions for clean video/pixel alignment
+        let w = max(2, Int((width * scale).rounded()) & ~1)
+        let h = max(2, Int((height * scale).rounded()) & ~1)
+        return CGSize(width: CGFloat(w), height: CGFloat(h))
+    }
+
+    private func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+        ]
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    private func currentBufferLumaGrid() -> [UInt8]? {
+        lock.lock()
+        let pb = latestPixelBuffer
+        lock.unlock()
+        guard let pb else { return nil }
+        let ci = CIImage(cvPixelBuffer: pb)
+        let scaleX = 16.0 / max(1, ci.extent.width)
+        let scaleY = 16.0 / max(1, ci.extent.height)
+        let tiny = ci.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        guard let cg = ciContext.createCGImage(tiny, from: CGRect(x: 0, y: 0, width: 16, height: 16)) else { return nil }
+        return computeLumaGrid(from: cg)
+    }
+
+    private func computeLumaGrid(from image: CGImage) -> [UInt8] {
+        var pixels = [UInt8](repeating: 0, count: 16 * 16)
+        let gray = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: 16,
+            height: 16,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: gray,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return pixels }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        return pixels
+    }
+
+    private func gridDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1.0 }
+        var total = 0
+        for i in 0..<a.count {
+            total += abs(Int(a[i]) - Int(b[i]))
+        }
+        return Double(total) / (Double(a.count) * 255.0)
+    }
+}

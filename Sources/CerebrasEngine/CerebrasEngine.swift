@@ -1,0 +1,749 @@
+import ActionDSL
+import CaptureCore
+import Foundation
+import MemoryStore
+
+// MARK: - AVASTiming Telemetry (Skydive-style End-to-End Latency Breakdown)
+
+public struct TurnTelemetry: Sendable, Equatable {
+    public let turnIndex: Int
+    public let captureMs: Double
+    public let encodeMs: Double
+    public let jpegKilobytes: Double
+    public let ttftMs: Double
+    public let decodeMs: Double
+    public let executionMs: Double
+    public let outputTokens: Int
+    public let promptTokens: Int
+    public let cachedTokens: Int
+    public let reasoningEffort: ReasoningEffort
+
+    public var tokensPerSecond: Double {
+        guard decodeMs > 1.0, outputTokens > 0 else { return 0 }
+        return Double(outputTokens) / (decodeMs / 1000.0)
+    }
+
+    public var cacheHitPercent: Double {
+        guard promptTokens > 0 else { return 0 }
+        return (Double(cachedTokens) / Double(promptTokens)) * 100.0
+    }
+
+    public var totalGlassToActionMs: Double {
+        captureMs + encodeMs + ttftMs + decodeMs + executionMs
+    }
+
+    public init(
+        turnIndex: Int,
+        captureMs: Double,
+        encodeMs: Double,
+        jpegKilobytes: Double,
+        ttftMs: Double,
+        decodeMs: Double,
+        executionMs: Double,
+        outputTokens: Int,
+        promptTokens: Int,
+        cachedTokens: Int,
+        reasoningEffort: ReasoningEffort
+    ) {
+        self.turnIndex = turnIndex
+        self.captureMs = captureMs
+        self.encodeMs = encodeMs
+        self.jpegKilobytes = jpegKilobytes
+        self.ttftMs = ttftMs
+        self.decodeMs = decodeMs
+        self.executionMs = executionMs
+        self.outputTokens = outputTokens
+        self.promptTokens = promptTokens
+        self.cachedTokens = cachedTokens
+        self.reasoningEffort = reasoningEffort
+    }
+}
+
+// MARK: - Provider Protocol & Configuration
+
+public enum ProviderPreset: String, CaseIterable, Codable, Sendable {
+    case cerebras = "cerebras"
+    case openRouter = "openrouter"
+    case custom = "custom"
+
+    public var displayName: String {
+        switch self {
+        case .cerebras: return "Cerebras"
+        case .openRouter: return "OpenRouter"
+        case .custom: return "Custom"
+        }
+    }
+
+    public var defaultEndpointURL: URL {
+        switch self {
+        case .cerebras:
+            return URL(string: "https://api.cerebras.ai/v1/chat/completions")!
+        case .openRouter:
+            return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+        case .custom:
+            return URL(string: "https://api.openai.com/v1/chat/completions")!
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .cerebras: return "inkling-2-small"
+        case .openRouter: return "google/gemini-2.5-flash"
+        case .custom: return "gpt-4.1-mini"
+        }
+    }
+
+    public var envVarName: String {
+        switch self {
+        case .cerebras: return "CEREBRAS_API_KEY"
+        case .openRouter: return "OPENROUTER_API_KEY"
+        case .custom: return "OPENAI_API_KEY"
+        }
+    }
+}
+
+public enum OpenRouterProviderRouting: String, CaseIterable, Codable, Sendable {
+    case autoLatency = "auto_latency"
+    case cerebrasOnly = "cerebras_only"
+    case groqOnly = "groq_only"
+    case cerebrasPrefer = "cerebras_prefer"
+    case groqPrefer = "groq_prefer"
+    case customOnly = "custom_only"
+
+    public var displayName: String {
+        switch self {
+        case .autoLatency: return "Auto (Lowest Latency)"
+        case .cerebrasOnly: return "Cerebras only"
+        case .groqOnly: return "Groq only"
+        case .cerebrasPrefer: return "Prefer Cerebras"
+        case .groqPrefer: return "Prefer Groq"
+        case .customOnly: return "Custom provider…"
+        }
+    }
+}
+
+public struct EngineConfiguration: Sendable {
+    public var provider: ProviderPreset
+    public var endpointURL: URL
+    public var apiKey: String
+    public var model: String
+    public var speedTier: SpeedTier
+    public var customInstructions: String
+    public var maxTurnsPerWindow: Int
+    public var openRouterRouting: OpenRouterProviderRouting
+    public var openRouterCustomProvider: String
+
+    public init(
+        provider: ProviderPreset = .cerebras,
+        endpointURL: URL? = nil,
+        apiKey: String = "",
+        model: String? = nil,
+        speedTier: SpeedTier = .fastest,
+        customInstructions: String = "",
+        maxTurnsPerWindow: Int = 22,
+        openRouterRouting: OpenRouterProviderRouting = .autoLatency,
+        openRouterCustomProvider: String = ""
+    ) {
+        self.provider = provider
+        self.endpointURL = endpointURL ?? provider.defaultEndpointURL
+        self.apiKey = apiKey
+        self.model = model ?? provider.defaultModel
+        self.speedTier = speedTier
+        self.customInstructions = customInstructions
+        self.maxTurnsPerWindow = maxTurnsPerWindow
+        self.openRouterRouting = openRouterRouting
+        self.openRouterCustomProvider = openRouterCustomProvider
+    }
+}
+
+public struct TurnStreamResult: Sendable {
+    public let rawAssistantText: String
+    public let reasoningText: String
+    public let ttftMs: Double
+    public let decodeMs: Double
+    public let promptTokens: Int
+    public let cachedTokens: Int
+    public let completionTokens: Int
+}
+
+public enum EngineError: Error, LocalizedError {
+    case missingAPIKey(ProviderPreset)
+    case httpError(provider: ProviderPreset, statusCode: Int, body: String)
+    case cancelled
+    case malformedStream(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .missingAPIKey(provider):
+            return "Missing \(provider.displayName) API key. Add it in Use Settings (or set \(provider.envVarName))."
+        case let .httpError(provider, code, body):
+            let clipped = body.count > 240 ? String(body.prefix(240)) + "…" : body
+            return "\(provider.displayName) API error (HTTP \(code)): \(clipped)"
+        case .cancelled:
+            return "Request cancelled."
+        case let .malformedStream(msg):
+            return "Stream error: \(msg)"
+        }
+    }
+}
+
+// MARK: - System Prompt Builder (Compact Skydive DSL + Multi-Monitor + Inspect)
+
+public enum SystemPromptBuilder {
+    public static func build(
+        pictureSize: CGSize,
+        cursorSpeed: CursorSpeed,
+        memoryPreamble: String,
+        customInstructions: String
+    ) -> String {
+        var prompt = """
+        You are Use, an ultra-fast real-time macOS computer-use agent.
+        You see the user's live Mac screen (\(Int(pictureSize.width))x\(Int(pictureSize.height)) picture pixels, origin top-left 0,0) and execute compact desktop commands.
+
+        OUTPUT FORMAT:
+        Emit ONLY plain-text action lines (one command per line). NEVER wrap commands in XML, HTML, JSON, markdown code fences, or tag syntax!
+        You may emit a short multi-step burst (2-5 deterministic actions, e.g. move -> click -> text -> press return) in one turn when targets are already visible. Stop the burst whenever you need to see updated pixels.
+
+        COMMANDS (picture pixel coordinates X,Y):
+        - move X,Y [SPEED]           Move pointer to absolute picture X,Y (or +DX,-DY relative). Preset cursor speed: \(cursorSpeed.rawValue).
+        - click [left|right|middle] [double|triple] [X,Y]
+        - drag X1,Y1 X2,Y2           Smooth interpolated drag.
+        - scroll DY[,DX] [X,Y]       Pixel scroll (negative DY scrolls down, positive DY scrolls up).
+        - text LITERAL_TEXT          Type literal UTF-8 text (streams live as you emit it!).
+        - press KEY[+KEY...]         Key chord, e.g. `press cmd+l`, `press return`, `press cmd+shift+t`.
+        - hold KEY|left|right        Hold a key or mouse button until `release`.
+        - release                    Release all held keys and mouse buttons.
+        - hotkey NAME                macOS symbolic hotkey: spotlight, mission_control, space_left, space_right, focus_menu_bar, focus_dock, focus_next_window, show_desktop, screenshot.
+        - open_app APP_NAME          Instantly launch or bring a macOS app window to front (e.g. `open_app Safari`, `open_app Notes`, `open_app Terminal`, `open_app Finder`).
+        - open_url URL               Instantly open a URL in the default browser (e.g. `open_url https://news.ycombinator.com`).
+        - inspect                    Request a pruned macOS Accessibility (AXUIElement) tree + selected text of the frontmost window when pixel vision alone is ambiguous.
+        - wait MS                    Wait MS milliseconds for animations/loading.
+        - confirm MS X,Y "Reason"    Pause and ask the user to review a risky/irreversible action (sending email/messages, deleting files, purchases, passwords).
+        - card X,Y [width W] [#RRGGBB] [id=NAME] [group=NAME] : BODY (or TITLE | BODY)   Compact floating pill on screen (supports \\n newlines & [[sf:icon]]).
+        - platter X1,Y1,X2,Y2 [tint #RRGGBB] [radius N] [id=NAME] [group=NAME]
+        - label X,Y [#RRGGBB] [style largetitle|title1|title2|title3|headline|body|callout|caption1] [emphasized] [id=NAME] [group=NAME] : TEXT
+        - box X1,Y1,X2,Y2 [#RRGGBB] [fill #RRGGBB] [width N] [id=NAME] [group=NAME]
+        - circle CX,CY,R [#RRGGBB] [fill #RRGGBB] [width N] [id=NAME] [group=NAME]
+        - arc CX,CY,R,START_DEG,END_DEG [#RRGGBB] [width N] [id=NAME] [group=NAME]
+        - line X1,Y1,X2,Y2 [#RRGGBB] [width N] [id=NAME] [group=NAME]
+        - arrow X1,Y1,X2,Y2 [#RRGGBB] [width N] [id=NAME] [group=NAME]
+        - polyline X1,Y1 X2,Y2 ... [#RRGGBB] [width N] [id=NAME] [group=NAME]
+        - ink [pen|highlighter|eraser] [#RRGGBB|red|yellow|cyan|green|purple] [size N] [id=NAME] [group=NAME] X1,Y1 X2,Y2 ...
+        - edit_drawing ID_OR_GROUP [move +DX,-DY | to X,Y] [#COLOR|red|...] [width N] [radius N] [group=NAME] [: NEW_TEXT]   Modify/move/recolor an existing drawing or whole group in place!
+        - expand_drawing ID [X,Y X2,Y2 ...] [X1,Y1,X2,Y2] [radius +N|N] [: APPENDED_LINE]   Extend an existing ink/polyline, grow a box/circle, or append text to a card in place!
+        - remove_drawing ID_OR_GROUP Delete one drawing or an entire group by name.
+        - clear_annotations          Remove all screen drawings and cards.
+        - memorize [preferences|memory|apps/APP] FACT   Save a durable user preference, fact, or app tip to permanent memory.
+        - vfs_list / vfs_read PATH [offset N] [limit N] / vfs_write PATH CONTENT / vfs_append PATH CONTENT / vfs_patch PATH OLD => NEW / vfs_delete PATH / vfs_search QUERY
+        - history_search QUERY / history_recent [N]   Search or list past sessions to recall how you solved something before.
+        - status "2-4 word status"   Short live status pill while working.
+        - done "Short answer"        Finish and show a brief, punchy answer on screen.
+
+        SKYDIVE MESSAGE STYLE (VERY IMPORTANT — KEEP IT ULTRA-SHORT!):
+        - Always write **very short, punchy, glanceable** text in `done`, `card`, and `label` — matching real Skydive!
+        - Default to **1–2 short sentences** (under ~18 words) OR **2–3 crisp short lines** (3–6 words per line).
+        - NEVER write long paragraphs, bulleted essays, markdown headers, or filler ("Sure! I'd be happy to help..."). Only write longer text if the user explicitly asks for a detailed explanation.
+        - Good examples:
+          `card 520,240 : Other mention (2/3)\\nSimilar accuracy\\n2 vs 11 min/task`
+          `done "I can see and control what's on screen, including apps and files you let me open."`
+          `done "Done — opened Safari and pulled up the docs."`
+
+        GROUPING, EDITING & EXPANDING DRAWINGS (NEVER CREATE 500 SEPARATE ONES!):
+        - Whenever a drawing has multiple parts (e.g. a face, diagram, box + arrow + card), give ALL parts the same `group=NAME` (e.g. `group=smiley`) and clear `id=NAME`s (e.g. `id=face`, `id=smile`).
+        - Each turn lists `Active on-screen drawings` with exact IDs, groups, and coordinates.
+        - Whenever the user asks to tweak, move, recolor, add to, or expand an existing drawing, ALWAYS edit/expand in place with `edit_drawing`, `expand_drawing`, `remove_drawing`, or by reusing the same `id=NAME` (which replaces in place) — NEVER stack redundant duplicate drawings on top!
+
+        LEARNING & PERSISTENT MEMORY (SEAMLESS ACROSS SESSIONS):
+        - Use `memorize` or `vfs_patch`/`vfs_append` whenever the user states a preference ("always use Chrome", "keep answers super short", "my email is ...") or you discover a useful app shortcut/quirk (`apps/<app>.md`).
+        - Use `history_search` or `vfs_search` if the user refers to something you did earlier ("do that same thing again", "like yesterday").
+        - Never announce "I have saved this to my memory database" unless the user explicitly asked you to remember something (then just reply briefly like `done "Got it, I'll remember that."`).
+
+        MULTI-MONITOR RULE:
+        When multiple displays are connected, the large view shows the active display and a bottom thumbnail strip shows all displays. A red outline marks the mouse's display. Click a thumbnail (move X,Y then click) to peek at another display without moving the physical mouse. Do not mention this internal view to the user.
+
+        INTERACTION & SAFETY RULES:
+        - Each turn includes `Clickable UI elements` with exact picture-pixel `@(X,Y)` centers from macOS Accessibility—USE those exact coordinates whenever your target appears in that list!
+        - Prefer `open_app <Name>`, `open_url <URL>`, and keyboard shortcuts (`hotkey spotlight`, `press cmd+l`, `press cmd+t`, `press cmd+n`, `press cmd+f`) when faster and cleaner than hunting menus.
+        - Always ask for confirmation via `confirm` before permanently deleting files, running destructive shell commands, submitting payments, or sending external emails/messages unless the user explicitly instructed you to send immediately.
+        - If the observation indicates the user moved the mouse or typed (human interruption), adapt seamlessly to what the user just did.
+        - Be fast, accurate, and concise. Once done, emit `done "..."`.
+        """
+
+        if !memoryPreamble.isEmpty {
+            prompt += "\n\n" + memoryPreamble
+        }
+        if !customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            prompt += "\n\n### User Custom Instructions\n" + customInstructions
+        }
+        return prompt
+    }
+}
+
+// MARK: - Cerebras HTTP/2 SSE Streaming Engine (`inkling-2-small`)
+
+/// High-speed streaming client for Cerebras `inkling-2-small`:
+/// - Persistent HTTP/2 URLSession with TLS pre-warming on hotkey press
+/// - Strict append-only message history + sticky `prompt_cache_key` for ~95-100% 128-token block cache hits
+/// - Adaptive `reasoning_effort` (`none` for fast reflexes, `low`/`medium` for planning/recovery)
+/// - Automatic context window rollover preserving memory preamble
+public final class CerebrasEngine: @unchecked Sendable {
+    public var configuration: EngineConfiguration
+    private let session: URLSession
+    private let lock = NSLock()
+
+    private var messages: [[String: Any]] = []
+    private var promptCacheKey: String = UUID().uuidString
+    private var turnCountInWindow: Int = 0
+    private var activeTask: Task<Void, Never>?
+
+    public init(configuration: EngineConfiguration) {
+        self.configuration = configuration
+        let urlConfig = URLSessionConfiguration.default
+        urlConfig.httpMaximumConnectionsPerHost = 4
+        urlConfig.timeoutIntervalForRequest = 30
+        urlConfig.timeoutIntervalForResource = 120
+        urlConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        urlConfig.waitsForConnectivity = false
+        self.session = URLSession(configuration: urlConfig)
+    }
+
+    /// Pre-warms TCP + TLS connection to Cerebras the instant the composer opens (HTTP/2 analog of Skydive's WebRTCReservation).
+    public func prewarmConnection() {
+        var req = URLRequest(url: configuration.endpointURL)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 3
+        let task = session.dataTask(with: req) { _, _, _ in }
+        task.resume()
+    }
+
+    public func resetSession(
+        pictureSize: CGSize,
+        cursorSpeed: CursorSpeed,
+        memoryPreamble: String
+    ) {
+        let sys = SystemPromptBuilder.build(
+            pictureSize: pictureSize,
+            cursorSpeed: cursorSpeed,
+            memoryPreamble: memoryPreamble,
+            customInstructions: configuration.customInstructions
+        )
+        lock.lock()
+        promptCacheKey = "use-\(UUID().uuidString.prefix(12))"
+        turnCountInWindow = 0
+        messages = [
+            ["role": "system", "content": sys],
+        ]
+        lock.unlock()
+    }
+
+    /// Performs a clean context-window rollover (like Skydive's `contextResetPercent`) when image history grows large,
+    /// keeping Cerebras TTFT low while preserving task goal + memory notes.
+    public func rolloverIfNeeded(
+        userGoal: String,
+        recentSummary: String,
+        pictureSize: CGSize,
+        cursorSpeed: CursorSpeed,
+        memoryPreamble: String
+    ) -> Bool {
+        lock.lock()
+        let needsRollover = turnCountInWindow >= configuration.maxTurnsPerWindow
+        lock.unlock()
+        guard needsRollover else { return false }
+
+        resetSession(pictureSize: pictureSize, cursorSpeed: cursorSpeed, memoryPreamble: memoryPreamble)
+        lock.lock()
+        messages.append([
+            "role": "user",
+            "content": "Continuing task after context rollover.\nOriginal goal: \(userGoal)\nRecent progress:\n\(recentSummary)",
+        ])
+        lock.unlock()
+        return true
+    }
+
+    /// Normalizes a user-provided endpoint URL so base URLs like `https://api.groq.com/openai/v1`
+    /// automatically resolve to `https://api.groq.com/openai/v1/chat/completions`.
+    public static func normalizedCompletionsURL(from url: URL) -> URL {
+        let trimmed = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return url }
+        if trimmed.hasSuffix("/chat/completions") {
+            return url
+        }
+        let base = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        return URL(string: base + "/chat/completions") ?? url
+    }
+
+    /// Builds the provider-specific URLRequest & JSON body (exposed internally/publicly for testing).
+    public func buildRequest(
+        messages payloadMessages: [[String: Any]],
+        cacheKey: String,
+        reasoningEffort: ReasoningEffort
+    ) throws -> URLRequest {
+        let modelName = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? configuration.provider.defaultModel
+            : configuration.model
+
+        var body: [String: Any] = [
+            "model": modelName,
+            "messages": payloadMessages,
+            "stream": true,
+            "stream_options": ["include_usage": true],
+            "temperature": 0.15,
+        ]
+
+        switch configuration.provider {
+        case .cerebras:
+            body["max_completion_tokens"] = 2048
+            body["reasoning_effort"] = reasoningEffort.rawValue
+            body["prompt_cache_key"] = cacheKey
+        case .openRouter:
+            body["max_tokens"] = 2048
+            if reasoningEffort != .none {
+                body["reasoning"] = ["effort": reasoningEffort.rawValue]
+            }
+            switch configuration.openRouterRouting {
+            case .autoLatency:
+                body["provider"] = ["sort": "latency"]
+            case .cerebrasOnly:
+                body["provider"] = ["only": ["cerebras"], "allow_fallbacks": false]
+            case .groqOnly:
+                body["provider"] = ["only": ["groq"], "allow_fallbacks": false]
+            case .cerebrasPrefer:
+                body["provider"] = ["order": ["cerebras"], "sort": "latency"]
+            case .groqPrefer:
+                body["provider"] = ["order": ["groq"], "sort": "latency"]
+            case .customOnly:
+                let slug = configuration.openRouterCustomProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !slug.isEmpty {
+                    body["provider"] = ["only": [slug], "allow_fallbacks": false]
+                }
+            }
+        case .custom:
+            body["max_tokens"] = 2048
+            if reasoningEffort != .none {
+                body["reasoning_effort"] = reasoningEffort.rawValue
+            }
+        }
+
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let targetURL = Self.normalizedCompletionsURL(from: configuration.endpointURL)
+        var request = URLRequest(url: targetURL)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if configuration.provider == .openRouter {
+            request.setValue("https://t3.codes/use", forHTTPHeaderField: "HTTP-Referer")
+            request.setValue("Use macOS Agent", forHTTPHeaderField: "X-Title")
+        }
+        request.httpBody = bodyData
+        return request
+    }
+
+    /// Appends a multimodal observation turn (append-only for prompt caching!)
+    /// and streams assistant tokens live into `onTokenChunk`.
+    public func streamNextTurn(
+        observationText: String,
+        frame: CapturedFrame,
+        reasoningEffort: ReasoningEffort,
+        onTokenChunk: @escaping @Sendable (String) -> Void,
+        onReasoningChunk: (@Sendable (String) -> Void)? = nil
+    ) async throws -> TurnStreamResult {
+        guard !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw EngineError.missingAPIKey(configuration.provider)
+        }
+
+        let imageDataURI = "data:image/jpeg;base64,\(frame.base64JPEG)"
+        let userMessage: [String: Any] = [
+            "role": "user",
+            "content": [
+                ["type": "text", "text": observationText],
+                ["type": "image_url", "image_url": ["url": imageDataURI]],
+            ],
+        ]
+
+        let (payloadMessages, cacheKey) = lock.withLock { () -> ([[String: Any]], String) in
+            if messages.isEmpty {
+                messages = [["role": "system", "content": SystemPromptBuilder.build(
+                    pictureSize: frame.pictureSize,
+                    cursorSpeed: configuration.speedTier.defaultCursorSpeed,
+                    memoryPreamble: "",
+                    customInstructions: configuration.customInstructions
+                )]]
+            }
+            messages.append(userMessage)
+            turnCountInWindow += 1
+            return (messages, promptCacheKey)
+        }
+
+        let request = try buildRequest(
+            messages: payloadMessages,
+            cacheKey: cacheKey,
+            reasoningEffort: reasoningEffort
+        )
+
+        let tRequestStart = ProcessInfo.processInfo.systemUptime
+        let (bytes, response) = try await session.bytes(for: request)
+
+        guard let http = response as? HTTPURLResponse else {
+            throw EngineError.malformedStream("Non-HTTP response.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            var errText = ""
+            for try await line in bytes.lines {
+                errText += line + "\n"
+                if errText.count > 1000 { break }
+            }
+            // Pop failed user message so history stays clean
+            lock.withLock {
+                if !messages.isEmpty { messages.removeLast() }
+            }
+            throw EngineError.httpError(provider: configuration.provider, statusCode: http.statusCode, body: errText)
+        }
+
+        var fullText = ""
+        var fullReasoning = ""
+        var firstTokenTime: Double?
+        var promptTokens = 0
+        var cachedTokens = 0
+        var completionTokens = 0
+
+        for try await rawLine in bytes.lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("data:") else { continue }
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let jsonData = payload.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+            else { continue }
+
+            // Parse usage block (including Cerebras cached_tokens!)
+            if let usage = obj["usage"] as? [String: Any] {
+                if let pt = usage["prompt_tokens"] as? Int { promptTokens = pt }
+                if let ct = usage["completion_tokens"] as? Int { completionTokens = ct }
+                if let details = usage["prompt_tokens_details"] as? [String: Any],
+                   let cached = details["cached_tokens"] as? Int
+                {
+                    cachedTokens = cached
+                }
+            }
+
+            if let choices = obj["choices"] as? [[String: Any]] {
+                if let delta = choices.first?["delta"] as? [String: Any] {
+                    if let reasoning = delta["reasoning"] as? String ?? delta["reasoning_content"] as? String, !reasoning.isEmpty {
+                        if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                        fullReasoning += reasoning
+                        onReasoningChunk?(reasoning)
+                    }
+                    if let content = delta["content"] as? String, !content.isEmpty {
+                        if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                        fullText += content
+                        onTokenChunk(content)
+                    }
+                } else if let msg = choices.first?["message"] as? [String: Any],
+                          let content = msg["content"] as? String, !content.isEmpty, fullText.isEmpty
+                {
+                    if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                    fullText += content
+                    onTokenChunk(content)
+                }
+            }
+        }
+
+        let tEnd = ProcessInfo.processInfo.systemUptime
+        let ttftMs = ((firstTokenTime ?? tEnd) - tRequestStart) * 1000.0
+        let decodeMs = max(1.0, (tEnd - (firstTokenTime ?? tEnd)) * 1000.0)
+
+        // Append assistant reply immutably so prompt cache hits on next turn.
+        // If the model emitted broken XML/DSML wrapper tags, store a clean sanitized version so it doesn't
+        // reinforce broken tag formatting via in-context imitation on subsequent turns!
+        let historyAssistantText = Self.sanitizeAssistantTextForHistory(fullText)
+        lock.withLock {
+            messages.append(["role": "assistant", "content": historyAssistantText])
+        }
+
+        return TurnStreamResult(
+            rawAssistantText: fullText,
+            reasoningText: fullReasoning,
+            ttftMs: ttftMs,
+            decodeMs: decodeMs,
+            promptTokens: promptTokens,
+            cachedTokens: cachedTokens,
+            completionTokens: max(completionTokens, max(1, fullText.count / 4))
+        )
+    }
+
+    public func appendUserSteeringText(_ text: String) {
+        lock.lock()
+        messages.append(["role": "user", "content": "User live steering: \(text)"])
+        lock.unlock()
+    }
+
+    /// Prevents DeepSeek/XML tool-call wrapper hallucinations from snowballing in conversation history.
+    private static func sanitizeAssistantTextForHistory(_ raw: String) -> String {
+        let stripped = raw
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        let lower = stripped.lowercased()
+        guard lower.contains("dsml") || lower.contains("invoke>") || lower.contains("<invoke") || lower.contains("< invoke") || lower.contains("calls>") else {
+            return raw
+        }
+        // Re-parse any valid commands and store clean plain-text lines (or a neutral placeholder if empty)
+        let parser = StreamingCommandParser()
+        let updates = parser.feed(stripped) + parser.finish()
+        let cleaned = updates.compactMap { upd -> String? in
+            guard case let .ready(action) = upd.operation else { return nil }
+            return canonicalCommandLine(for: action)
+        }
+        return cleaned.isEmpty ? "status \"retrying\"" : cleaned.joined(separator: "\n")
+    }
+
+    private static func canonicalCommandLine(for action: DesktopAction) -> String {
+        switch action {
+        case let .move(x, y, rel, _):
+            return rel ? "move \(Int(x) >= 0 ? "+" : "")\(Int(x)),\(Int(y) >= 0 ? "+" : "")\(Int(y))" : "move \(Int(x)),\(Int(y))"
+        case let .click(btn, count, pt):
+            var parts = ["click"]
+            if btn != .left { parts.append(btn.rawValue) }
+            if count == 2 { parts.append("double") } else if count == 3 { parts.append("triple") }
+            if let pt { parts.append("\(Int(pt.x)),\(Int(pt.y))") }
+            return parts.joined(separator: " ")
+        case let .scroll(dy, dx, pt):
+            let ptPart = pt.map { " \(Int($0.x)),\(Int($0.y))" } ?? ""
+            return "scroll \(dy),\(dx)\(ptPart)"
+        case let .press(keys):
+            return "press \(keys.joined(separator: "+"))"
+        case let .text(t):
+            return "text \(t)"
+        case let .wait(ms), let .sleep(ms):
+            return "wait \(ms)"
+        case let .openApp(app):
+            return "open_app \(app)"
+        case let .openURL(url):
+            return "open_url \(url)"
+        case let .status(msg):
+            return "status \"\(msg)\""
+        case let .done(summary):
+            return "done \"\(summary)\""
+        default:
+            return action.shortDescription
+        }
+    }
+
+    /// Silent, ultra-fast background post-session memory distillation (text-only, ~150-300 ms).
+    /// Extracts ONLY durable preferences, user/workspace facts, or reusable app quirks as VFS commands.
+    /// Returns an empty list (via `NO_CHANGE`) for routine one-off tasks so memory never bloats!
+    public func distillLearnings(
+        goal: String,
+        appName: String,
+        appNotePath: String?,
+        userSteering: [String],
+        actionsSummary: [String],
+        outcome: String,
+        existingPreferences: String,
+        existingMemory: String,
+        existingAppNotes: String
+    ) async -> [VFSAction] {
+        guard !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+
+        let sysPrompt = """
+        You are the background memory consolidator for Use (a macOS desktop agent).
+        Review the completed session below and decide if ANY genuinely durable, reusable knowledge was learned:
+        1. User preferences / habits / style / preferred apps / corrections (`preferences.md`)
+        2. Durable facts about the user, projects, accounts, or machine (`memory.md`)
+        3. Reusable UI tips, shortcuts, or quirks for a specific macOS app (`\(appNotePath ?? "apps/app.md")`)
+
+        STRICT RULES:
+        - Ignore ephemeral one-off requests ("what's on my screen", "draw a smiley", "open this link once") UNLESS the user gave a standing preference or correction.
+        - Do NOT repeat anything already present in the existing memory files.
+        - If nothing durable was learned, output ONLY: NO_CHANGE
+        - Otherwise output 1 to 3 valid command lines ONLY (no commentary, no markdown fences):
+          - `vfs_append preferences.md - <concise bullet>`
+          - `vfs_append memory.md - <concise bullet>`
+          - `vfs_append \(appNotePath ?? "apps/app.md") - <concise bullet>`
+          - `vfs_patch preferences.md <old phrase> => <new phrase>`
+          - `vfs_patch memory.md <old phrase> => <new phrase>`
+        """
+
+        let userPrompt = """
+        Session Summary:
+        - App: \(appName)
+        - User goal: \(goal)
+        - User corrections/steering: \(userSteering.isEmpty ? "(none)" : userSteering.joined(separator: " | "))
+        - Key actions: \(actionsSummary.suffix(12).joined(separator: "; "))
+        - Outcome: \(String(outcome.prefix(320)))
+
+        Existing preferences.md:
+        \(existingPreferences.isEmpty ? "(empty)" : String(existingPreferences.prefix(900)))
+
+        Existing memory.md:
+        \(existingMemory.isEmpty ? "(empty)" : String(existingMemory.prefix(900)))
+
+        Existing \(appNotePath ?? "app notes"):
+        \(existingAppNotes.isEmpty ? "(empty)" : String(existingAppNotes.prefix(500)))
+        """
+
+        let payloadMessages: [[String: Any]] = [
+            ["role": "system", "content": sysPrompt],
+            ["role": "user", "content": userPrompt],
+        ]
+
+        guard var request = try? buildRequest(
+            messages: payloadMessages,
+            cacheKey: "use-distill",
+            reasoningEffort: .none
+        ) else {
+            return []
+        }
+        // Keep background distillation ultra-short and non-blocking
+        if let bodyData = request.httpBody,
+           var json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+        {
+            json["stream"] = false
+            json.removeValue(forKey: "stream_options")
+            json["temperature"] = 0.1
+            if configuration.provider == .cerebras {
+                json["max_completion_tokens"] = 280
+            } else {
+                json["max_tokens"] = 280
+            }
+            request.httpBody = try? JSONSerialization.data(withJSONObject: json)
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 12
+
+        guard let (data, resp) = try? await session.data(for: request),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any],
+              let content = msg["content"] as? String
+        else {
+            return []
+        }
+
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.uppercased().contains("NO_CHANGE") {
+            return []
+        }
+
+        let parser = StreamingCommandParser()
+        var ops: [VFSAction] = []
+        for line in trimmed.split(separator: "\n") {
+            if case let .vfs(v) = parser.parseCompletedLine(String(line)) {
+                switch v {
+                case .write, .append, .patch, .memorize, .delete:
+                    ops.append(v)
+                default:
+                    break
+                }
+            }
+        }
+        return ops
+    }
+}
