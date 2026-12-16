@@ -289,12 +289,16 @@ public final class DesktopExecutor: @unchecked Sendable {
         if isCancelled() { throw InputExecutionError.interruptedByUser }
 
         var modFlags: CGEventFlags = []
+        var modKeyCodes: [(CGKeyCode, CGEventFlags)] = []
         var primaryKey: CGKeyCode?
 
         for key in keys {
             let lower = key.lowercased()
             if let flag = modifierFlag(for: lower) {
                 modFlags.insert(flag)
+                if let mCode = KeyCodeMap.keyCode(for: lower) {
+                    modKeyCodes.append((mCode, flag))
+                }
             } else if let code = KeyCodeMap.keyCode(for: lower) {
                 primaryKey = code
             } else {
@@ -302,7 +306,27 @@ public final class DesktopExecutor: @unchecked Sendable {
             }
         }
 
+        // Modifier chords (Cmd+W, Cmd+R, Cmd+Shift+W, Cmd+Space, Cmd+Opt+F) MUST be posted to `.cghidEventTap`
+        // with explicit modifier key-down / key-up transitions so Safari, Mail, AppKit NSMenu, and macOS system shortcuts
+        // always trigger reliably!
+        let tap: CGEventTapLocation = modFlags.isEmpty ? .cgSessionEventTap : .cghidEventTap
+
         if let code = primaryKey {
+            // 1. Press modifiers down explicitly
+            var activeMods: CGEventFlags = []
+            for (mCode, mFlag) in modKeyCodes {
+                activeMods.insert(mFlag)
+                if let mDown = CGEvent(keyboardEventSource: eventSource.source, virtualKey: mCode, keyDown: true) {
+                    eventSource.stamp(mDown)
+                    mDown.flags = activeMods
+                    mDown.post(tap: tap)
+                }
+            }
+            if !modKeyCodes.isEmpty {
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
+
+            // 2. Press & release primary key with full modifier flags
             guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: code, keyDown: false)
             else { throw InputExecutionError.eventCreationFailed }
@@ -310,9 +334,23 @@ public final class DesktopExecutor: @unchecked Sendable {
             eventSource.stamp(up)
             down.flags = modFlags
             up.flags = modFlags
-            down.post(tap: .cgSessionEventTap)
-            try? await Task.sleep(nanoseconds: 14_000_000)
-            up.post(tap: .cgSessionEventTap)
+            down.post(tap: tap)
+            try? await Task.sleep(nanoseconds: 18_000_000)
+            up.post(tap: tap)
+
+            // 3. Release modifiers cleanly in reverse order
+            if !modKeyCodes.isEmpty {
+                try? await Task.sleep(nanoseconds: 8_000_000)
+                var remainingMods = activeMods
+                for (mCode, mFlag) in modKeyCodes.reversed() {
+                    remainingMods.remove(mFlag)
+                    if let mUp = CGEvent(keyboardEventSource: eventSource.source, virtualKey: mCode, keyDown: false) {
+                        eventSource.stamp(mUp)
+                        mUp.flags = remainingMods
+                        mUp.post(tap: tap)
+                    }
+                }
+            }
         } else if !modFlags.isEmpty, let firstMod = keys.first, let modCode = KeyCodeMap.keyCode(for: firstMod.lowercased()) {
             guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: modCode, keyDown: true),
                   let up = CGEvent(keyboardEventSource: eventSource.source, virtualKey: modCode, keyDown: false)
@@ -320,9 +358,10 @@ public final class DesktopExecutor: @unchecked Sendable {
             eventSource.stamp(down)
             eventSource.stamp(up)
             down.flags = modFlags
-            down.post(tap: .cgSessionEventTap)
+            down.post(tap: tap)
             try? await Task.sleep(nanoseconds: 14_000_000)
-            up.post(tap: .cgSessionEventTap)
+            up.flags = []
+            up.post(tap: tap)
         }
     }
 

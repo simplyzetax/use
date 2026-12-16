@@ -75,6 +75,9 @@ public final class ScreenOverlayModel: ObservableObject {
     @Published public var hoveredDrawingIDs: Set<String> = []
     @Published public var activeTransform: CoordinateTransform?
     @Published public var pendingConfirmation: PendingConfirmation?
+    /// Exact rendered frames (in overlay-local top-left coordinates) reported by SwiftUI for cards & labels
+    /// so hit-testing and the hover `×` button align pixel-perfectly to the real pill!
+    public var renderedLocalFrames: [String: CGRect] = [:]
 
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var lastCursorTime: Double = 0
@@ -317,6 +320,7 @@ public final class ScreenOverlayModel: ObservableObject {
         drawings.removeAll { removedIDs.contains($0.id) }
         for id in removedIDs {
             userOffsets.removeValue(forKey: id)
+            renderedLocalFrames.removeValue(forKey: id)
         }
         hoveredDrawingIDs.subtract(removedIDs)
     }
@@ -325,6 +329,7 @@ public final class ScreenOverlayModel: ObservableObject {
         drawings.removeAll { ids.contains($0.id) }
         for id in ids {
             userOffsets.removeValue(forKey: id)
+            renderedLocalFrames.removeValue(forKey: id)
         }
         hoveredDrawingIDs.subtract(ids)
     }
@@ -332,6 +337,7 @@ public final class ScreenOverlayModel: ObservableObject {
     public func clearDrawings() {
         drawings.removeAll()
         userOffsets.removeAll()
+        renderedLocalFrames.removeAll()
         hoveredDrawingIDs.removeAll()
         nextAutoDrawingNum = 1
     }
@@ -608,12 +614,12 @@ public final class ScreenOverlayController {
     }
 
     private func showCloseButton(for group: HoverGroup) {
-        let size: CGFloat = 26
+        let size: CGFloat = 22
         let bounds = group.unionBounds
         let primaryHeight = NSScreen.screens.first?.frame.height ?? currentScreenFrame.height
-        // Position frosted glass `×` button cleanly on the top-right corner of the hovered drawing group
-        let cocoaX = min(max(currentScreenFrame.minX + 8, bounds.maxX - size / 2), currentScreenFrame.maxX - size - 8)
-        let cocoaY = min(max(currentScreenFrame.minY + 8, primaryHeight - bounds.minY - size / 2), currentScreenFrame.maxY - size - 8)
+        // Tuck the frosted `×` circle snugly onto the exact top-right corner of the hovered pill/drawing
+        let cocoaX = min(max(currentScreenFrame.minX + 6, bounds.maxX - size * 0.55), currentScreenFrame.maxX - size - 6)
+        let cocoaY = min(max(currentScreenFrame.minY + 6, primaryHeight - bounds.minY - size * 0.45), currentScreenFrame.maxY - size - 6)
         let rect = NSRect(x: cocoaX, y: cocoaY, width: size, height: size)
 
         if hoveredCloseTargetKey == group.key, let existing = closeButtonPanel, existing.isVisible {
@@ -662,6 +668,17 @@ public final class ScreenOverlayController {
     }
 
     private func desktopBounds(for spec: DrawingSpec) -> CGRect {
+        // Use exact measured SwiftUI frame when available (cards & labels) so hover & `×` placement are pixel-accurate!
+        if let localRect = model.renderedLocalFrames[spec.id], localRect.width > 4, localRect.height > 4 {
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? currentScreenFrame.height
+            let screenTopDesktopY = primaryHeight - currentScreenFrame.maxY
+            return CGRect(
+                x: currentScreenFrame.minX + localRect.minX,
+                y: screenTopDesktopY + localRect.minY,
+                width: localRect.width,
+                height: localRect.height
+            )
+        }
         let mapPic: (CGPoint) -> CGPoint = { [weak self] picPt in
             guard let self, let transform = self.model.activeTransform else { return picPt }
             if case let .desktopPoint(dpt, _) = transform.resolve(picturePoint: picPt) { return dpt }
@@ -671,13 +688,13 @@ public final class ScreenOverlayController {
         switch spec.kind {
         case .card:
             let c = mapPic(spec.points.first ?? .zero)
-            let w = max(200, min(560, spec.width))
-            let h: CGFloat = 110
+            let w = max(160, min(360, spec.width))
+            let h: CGFloat = 62
             return CGRect(x: c.x - w / 2 + offset.width, y: c.y - h / 2 + offset.height, width: w, height: h)
         case .label:
             let c = mapPic(spec.points.first ?? .zero)
-            let w: CGFloat = min(400, max(120, CGFloat((spec.text?.count ?? 12) * 8 + 32)))
-            let h: CGFloat = 44
+            let w: CGFloat = min(360, max(100, CGFloat((spec.text?.count ?? 12) * 8 + 26)))
+            let h: CGFloat = 36
             return CGRect(x: c.x - w / 2 + offset.width, y: c.y - h / 2 + offset.height, width: w, height: h)
         case .circle, .arc:
             let c = mapPic(spec.points.first ?? .zero)
@@ -760,14 +777,14 @@ private struct GlassCloseCircleButton: View {
                 Circle()
                     .fill(.ultraThinMaterial)
                 Circle()
-                    .fill(isHovered ? Color.red.opacity(0.82) : Color.black.opacity(0.45))
+                    .fill(isHovered ? Color.red.opacity(0.88) : Color(red: 0.14, green: 0.14, blue: 0.15).opacity(0.92))
                 Circle()
-                    .strokeBorder(.white.opacity(0.45), lineWidth: 1)
+                    .strokeBorder(.white.opacity(isHovered ? 0.55 : 0.28), lineWidth: 0.85)
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(.white)
             }
-            .frame(width: 24, height: 24)
+            .frame(width: 22, height: 22)
             .scaleEffect(isHovered ? 1.08 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.75), value: isHovered)
         }
@@ -815,6 +832,7 @@ private struct DesktopCanvasOverlayView: View {
             }
         }
         .frame(width: screenFrame.width, height: screenFrame.height)
+        .coordinateSpace(name: "overlayCanvas")
         .animation(.spring(response: 0.25, dampingFraction: 0.85), value: model.drawings.count)
     }
 
@@ -871,27 +889,51 @@ private struct DesktopCanvasOverlayView: View {
             if let pt = spec.points.first, let rawText = spec.text {
                 let local = pictureToLocal(pt)
                 let color = Color(hex: spec.colorHex) ?? .white
-                RichSymbolText(rawText, font: font(for: spec.textStyle, emphasized: spec.emphasized), color: color)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(.white.opacity(isHovered ? 0.65 : 0.28), lineWidth: isHovered ? 1.5 : 1)
-                    )
-                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 420)
-                    .position(clampedCenter(local, maxW: 420, maxH: 140))
+                let measured = model.renderedLocalFrames[spec.id]
+                let clampW = measured?.width ?? 220
+                let clampH = measured?.height ?? 38
+                ViewThatFits(in: .horizontal) {
+                    RichSymbolText(rawText, font: font(for: spec.textStyle, emphasized: spec.emphasized), color: color)
+                        .fixedSize()
+                    RichSymbolText(rawText, font: font(for: spec.textStyle, emphasized: spec.emphasized), color: color)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 360, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.90))
+                )
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.white.opacity(isHovered ? 0.45 : 0.18), lineWidth: isHovered ? 1.25 : 0.75)
+                )
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                .background(
+                    GeometryReader { g in
+                        Color.clear
+                            .onAppear { model.renderedLocalFrames[spec.id] = g.frame(in: .named("overlayCanvas")) }
+                            .onChange(of: g.frame(in: .named("overlayCanvas"))) { _, rect in
+                                model.renderedLocalFrames[spec.id] = rect
+                            }
+                    }
+                )
+                .position(clampedCenter(local, maxW: clampW, maxH: clampH))
             }
 
         case .card:
             if let pt = spec.points.first, let bodyText = spec.text {
                 let local = pictureToLocal(pt)
                 let accent = Color(hex: spec.colorHex) ?? .blue
-                let maxCardW = max(180, min(460, spec.width))
+                let maxCardW = max(180, min(420, spec.width))
                 let hasTitle = !(spec.title?.isEmpty ?? true)
-                VStack(alignment: .leading, spacing: hasTitle ? 5 : 0) {
+                let measured = model.renderedLocalFrames[spec.id]
+                let clampW = measured?.width ?? min(280, maxCardW)
+                let clampH = measured?.height ?? 68
+
+                let cardContent = VStack(alignment: .leading, spacing: hasTitle ? 4 : 0) {
                     if let title = spec.title, !title.isEmpty {
                         HStack(spacing: 6) {
                             Circle()
@@ -903,31 +945,46 @@ private struct DesktopCanvasOverlayView: View {
                     RichSymbolText(bodyText, font: .system(size: 14, weight: .medium, design: .default), color: .white.opacity(0.96))
                         .lineSpacing(2.5)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: maxCardW, alignment: .leading)
+
+                // Hug short Skydive-style pills skin-tight horizontally; wrap cleanly at maxCardW if longer!
+                ViewThatFits(in: .horizontal) {
+                    cardContent.fixedSize()
+                    cardContent
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: maxCardW - 26, alignment: .leading)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.86))
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.92))
                 )
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    hasTitle ? accent.opacity(isHovered ? 0.85 : 0.45) : .white.opacity(isHovered ? 0.50 : 0.18),
-                                    .white.opacity(0.10),
+                                    hasTitle ? accent.opacity(isHovered ? 0.80 : 0.42) : .white.opacity(isHovered ? 0.42 : 0.16),
+                                    .white.opacity(0.08),
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: isHovered ? 1.5 : 1.0
+                            lineWidth: isHovered ? 1.25 : 0.85
                         )
                 )
-                .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
-                .position(clampedCenter(local, maxW: maxCardW, maxH: 200))
+                .shadow(color: .black.opacity(0.34), radius: 12, y: 5)
+                .background(
+                    GeometryReader { g in
+                        Color.clear
+                            .onAppear { model.renderedLocalFrames[spec.id] = g.frame(in: .named("overlayCanvas")) }
+                            .onChange(of: g.frame(in: .named("overlayCanvas"))) { _, rect in
+                                model.renderedLocalFrames[spec.id] = rect
+                            }
+                    }
+                )
+                .position(clampedCenter(local, maxW: clampW, maxH: clampH))
             }
 
         default:

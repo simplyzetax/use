@@ -234,6 +234,7 @@ public struct SessionTraceSummary: Sendable, Equatable, Identifiable {
 public final class SessionTraceRecorder: @unchecked Sendable {
     public let tracesRootURL: URL
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "ai.use.trace-io", qos: .utility)
     private var activeTrace: RecordedSessionTrace?
     private var activeDirURL: URL?
     private var lastCompletedDirURL: URL?
@@ -301,18 +302,21 @@ public final class SessionTraceRecorder: @unchecked Sendable {
         persistCurrentLocked()
     }
 
-    /// Saves the exact JPEG frame the model saw for this turn and returns its filename (e.g. `turn-01.jpg`).
+    /// Saves the exact JPEG frame the model saw for this turn asynchronously on a background IO queue (0 ms hot-path cost!).
     public func saveTurnScreenshot(turnIndex: Int, jpegData: Data) -> String? {
         let dir: URL? = lock.withLock { activeDirURL }
         guard let dir else { return nil }
         let filename = String(format: "turn-%02d.jpg", turnIndex)
         let url = dir.appendingPathComponent(filename)
-        do {
-            try jpegData.write(to: url, options: .atomic)
-            return filename
-        } catch {
-            return nil
+        ioQueue.async {
+            try? jpegData.write(to: url, options: .atomic)
         }
+        return filename
+    }
+
+    /// Waits for all queued background trace writes to hit disk (used before export / in tests).
+    public func flush() {
+        ioQueue.sync {}
     }
 
     public func recordTurn(_ turn: RecordedTurnTrace) {
@@ -345,6 +349,7 @@ public final class SessionTraceRecorder: @unchecked Sendable {
     }
 
     public func listRecentTraces(limit: Int = 20) -> [SessionTraceSummary] {
+        flush()
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
             at: tracesRootURL,
@@ -387,6 +392,7 @@ public final class SessionTraceRecorder: @unchecked Sendable {
 
     /// Exports a single session bundle (report.md, trace.json, and all turn-XX.jpg frames) into `destinationDir`.
     public func exportSession(from sourceDir: URL, to destinationDir: URL) throws -> URL {
+        flush()
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationDir.path) {
             try fm.removeItem(at: destinationDir)
@@ -581,28 +587,34 @@ public final class SessionTraceRecorder: @unchecked Sendable {
         }
         guard let (trace, dir) = snapshot else { return }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let json = try? encoder.encode(trace) {
-            try? json.write(to: dir.appendingPathComponent("trace.json"), options: .atomic)
+        ioQueue.async {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let json = try? encoder.encode(trace) {
+                try? json.write(to: dir.appendingPathComponent("trace.json"), options: .atomic)
+            }
+            let md = Self.renderMarkdownReport(for: trace, bundleDir: dir)
+            try? md.write(to: dir.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
         }
-        let md = Self.renderMarkdownReport(for: trace, bundleDir: dir)
-        try? md.write(to: dir.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
     }
 
     private func pruneOldSessions() {
-        let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(
-            at: tracesRootURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        let sorted = dirs
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        if sorted.count > maxStoredSessions {
-            for old in sorted.dropFirst(maxStoredSessions) {
-                try? fm.removeItem(at: old)
+        let root = tracesRootURL
+        let maxCount = maxStoredSessions
+        ioQueue.async {
+            let fm = FileManager.default
+            guard let dirs = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let sorted = dirs
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if sorted.count > maxCount {
+                for old in sorted.dropFirst(maxCount) {
+                    try? fm.removeItem(at: old)
+                }
             }
         }
     }

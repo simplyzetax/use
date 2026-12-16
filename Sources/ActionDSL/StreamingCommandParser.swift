@@ -11,6 +11,12 @@ public final class StreamingCommandParser: @unchecked Sendable {
     private var lineBuffer: String = ""
     private var activeTextCommandID: String?
     private var accumulatedText: String = ""
+    private var activeDoneCommandID: String?
+    private var accumulatedDoneText: String = ""
+    private var activeDoneQuoted: Bool = false
+    private var activeInkPreviewID: String?
+    private var lastInkPreviewPointCount: Int = 0
+    private var prefetchedCursorForCurrentLine: Bool = false
     private var nextCommandNumber: Int = 1
     private var insideCodeFence: Bool = false
     private var insideActionsTag: Bool = false
@@ -25,6 +31,12 @@ public final class StreamingCommandParser: @unchecked Sendable {
         lineBuffer.removeAll(keepingCapacity: true)
         activeTextCommandID = nil
         accumulatedText.removeAll(keepingCapacity: true)
+        activeDoneCommandID = nil
+        accumulatedDoneText.removeAll(keepingCapacity: true)
+        activeDoneQuoted = false
+        activeInkPreviewID = nil
+        lastInkPreviewPointCount = 0
+        prefetchedCursorForCurrentLine = false
         insideCodeFence = false
         insideActionsTag = false
         seenActionsTag = false
@@ -34,6 +46,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
     }
 
     /// Feed incremental UTF-8 text tokens from SSE. Returns any updates ready for immediate dispatch.
+    /// Supports optimistic mid-line streaming for `text`, `done`, `ink`, and speculative cursor pre-flight!
     public func feed(_ chunk: String) -> [StreamingCommandUpdate] {
         var updates: [StreamingCommandUpdate] = []
         guard !chunk.isEmpty else { return updates }
@@ -42,7 +55,6 @@ public final class StreamingCommandParser: @unchecked Sendable {
             if ch == "\r" { continue }
             if ch == "\n" {
                 if let textID = activeTextCommandID {
-                    // Finalize streaming text command
                     updates.append(StreamingCommandUpdate(
                         commandID: textID,
                         operation: .ready(.text(accumulatedText))
@@ -51,18 +63,32 @@ public final class StreamingCommandParser: @unchecked Sendable {
                     accumulatedText.removeAll(keepingCapacity: true)
                     hasTextDeltaEmitted = false
                     lineBuffer.removeAll(keepingCapacity: true)
+                } else if let doneID = activeDoneCommandID {
+                    let finalSummary = cleanDoneText(accumulatedDoneText, wasQuoted: activeDoneQuoted)
+                    updates.append(StreamingCommandUpdate(
+                        commandID: doneID,
+                        operation: .ready(.done(summary: finalSummary))
+                    ))
+                    activeDoneCommandID = nil
+                    accumulatedDoneText.removeAll(keepingCapacity: true)
+                    activeDoneQuoted = false
+                    lineBuffer.removeAll(keepingCapacity: true)
                 } else {
                     let completed = lineBuffer
+                    let reuseInkID = activeInkPreviewID
                     lineBuffer.removeAll(keepingCapacity: true)
-                    if let parsed = parseCompletedLine(completed) {
-                        let cmdID = allocateCommandID()
+                    activeInkPreviewID = nil
+                    lastInkPreviewPointCount = 0
+                    prefetchedCursorForCurrentLine = false
+                    if let parsed = parseCompletedLine(completed, fallbackInkID: reuseInkID) {
+                        let cmdID = reuseInkID ?? allocateCommandID()
                         updates.append(StreamingCommandUpdate(commandID: cmdID, operation: .ready(parsed)))
                     }
                 }
             } else {
                 lineBuffer.append(ch)
 
-                // Check if we're currently streaming a `text ` command live
+                // 1. Live streaming `text ` command (character-by-character OS typing)
                 if let textID = activeTextCommandID {
                     accumulatedText.append(ch)
                     updates.append(StreamingCommandUpdate(
@@ -70,8 +96,19 @@ public final class StreamingCommandParser: @unchecked Sendable {
                         operation: .delta(appendText: String(ch))
                     ))
                     hasTextDeltaEmitted = true
-                } else if lineBuffer.count == 5, lineBuffer == "text " {
-                    // Transition immediately to live streaming text mode!
+                }
+                // 2. Live streaming `done "..."` command (instant live answer rendering in Use card!)
+                else if let doneID = activeDoneCommandID {
+                    accumulatedDoneText.append(ch)
+                    if !(activeDoneQuoted && ch == "\"") {
+                        updates.append(StreamingCommandUpdate(
+                            commandID: doneID,
+                            operation: .delta(appendText: String(ch))
+                        ))
+                    }
+                }
+                // Transition into live `text ` mode
+                else if lineBuffer == "text " {
                     let textID = allocateCommandID()
                     activeTextCommandID = textID
                     accumulatedText.removeAll(keepingCapacity: true)
@@ -80,6 +117,46 @@ public final class StreamingCommandParser: @unchecked Sendable {
                         commandID: textID,
                         operation: .begin(commandType: "text")
                     ))
+                }
+                // Transition into live `done "` mode
+                else if lineBuffer == "done \"" {
+                    let doneID = allocateCommandID()
+                    activeDoneCommandID = doneID
+                    activeDoneQuoted = true
+                    accumulatedDoneText.removeAll(keepingCapacity: true)
+                    updates.append(StreamingCommandUpdate(
+                        commandID: doneID,
+                        operation: .begin(commandType: "done")
+                    ))
+                }
+                // 3. Optimistic mid-line streaming on whitespace boundaries (`ink` live strokes & speculative cursor pre-flight!)
+                else if ch == " " {
+                    let trimmed = lineBuffer.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("ink ") {
+                        if let previewID = activeInkPreviewID ?? Optional(allocateCommandID()),
+                           case let .draw(spec)? = parseCompletedLine(trimmed, fallbackInkID: previewID),
+                           spec.kind == .ink,
+                           spec.points.count >= 2,
+                           spec.points.count > lastInkPreviewPointCount
+                        {
+                            activeInkPreviewID = previewID
+                            lastInkPreviewPointCount = spec.points.count
+                            updates.append(StreamingCommandUpdate(
+                                commandID: previewID,
+                                operation: .previewDrawing(spec)
+                            ))
+                        }
+                    } else if !prefetchedCursorForCurrentLine,
+                              (trimmed.hasPrefix("move ") || trimmed.hasPrefix("click "))
+                    {
+                        if let pt = extractSpeculativeCursorPoint(from: trimmed) {
+                            prefetchedCursorForCurrentLine = true
+                            updates.append(StreamingCommandUpdate(
+                                commandID: "prefetch_\(nextCommandNumber)",
+                                operation: .prefetchCursor(pt)
+                            ))
+                        }
+                    }
                 }
             }
         }
@@ -96,14 +173,48 @@ public final class StreamingCommandParser: @unchecked Sendable {
             ))
             activeTextCommandID = nil
             accumulatedText.removeAll(keepingCapacity: true)
+        } else if let doneID = activeDoneCommandID {
+            let finalSummary = cleanDoneText(accumulatedDoneText, wasQuoted: activeDoneQuoted)
+            updates.append(StreamingCommandUpdate(
+                commandID: doneID,
+                operation: .ready(.done(summary: finalSummary))
+            ))
+            activeDoneCommandID = nil
+            accumulatedDoneText.removeAll(keepingCapacity: true)
+            activeDoneQuoted = false
         } else if !lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let leftover = lineBuffer
+            let reuseInkID = activeInkPreviewID
             lineBuffer.removeAll(keepingCapacity: true)
-            if let parsed = parseCompletedLine(leftover) {
-                updates.append(StreamingCommandUpdate(commandID: allocateCommandID(), operation: .ready(parsed)))
+            activeInkPreviewID = nil
+            lastInkPreviewPointCount = 0
+            prefetchedCursorForCurrentLine = false
+            if let parsed = parseCompletedLine(leftover, fallbackInkID: reuseInkID) {
+                updates.append(StreamingCommandUpdate(commandID: reuseInkID ?? allocateCommandID(), operation: .ready(parsed)))
             }
         }
         return updates
+    }
+
+    private func cleanDoneText(_ raw: String, wasQuoted: Bool) -> String {
+        var s = raw
+        if wasQuoted, s.hasSuffix("\"") {
+            s.removeLast()
+        }
+        return s.replacingOccurrences(of: "\\n", with: "\n")
+    }
+
+    private func extractSpeculativeCursorPoint(from line: String) -> CGPoint? {
+        let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 2 else { return nil }
+        for tok in tokens.dropFirst() {
+            // Skip relative move tokens (+DX,-DY)
+            if tok.hasPrefix("+") || tok.hasPrefix("-") { return nil }
+            if let pt = parsePoint(tok) {
+                return pt
+            }
+        }
+        return nil
     }
 
     private func allocateCommandID() -> String {
@@ -113,7 +224,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
     // MARK: - Line Grammar Parser
 
-    public func parseCompletedLine(_ rawLine: String) -> DesktopAction? {
+    public func parseCompletedLine(_ rawLine: String, fallbackInkID: String? = nil) -> DesktopAction? {
         // Strip invisible zero-width characters (some models like DeepSeek inject U+200B inside tags)
         let stripped = rawLine
             .replacingOccurrences(of: "\u{200B}", with: "")
@@ -219,7 +330,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
         case "confirm.cancel":
             return .cancelConfirmation
         case "box", "rect", "fill", "line", "arrow", "circle", "arc", "polyline", "ink", "label", "platter", "card":
-            return parseDrawing(kind: verb, rest: rest)
+            return parseDrawing(kind: verb, rest: rest, fallbackInkID: fallbackInkID)
         case "edit_drawing", "update_drawing", "move_drawing":
             return parseEditDrawing(rest)
         case "expand_drawing", "extend_drawing", "append_drawing":
@@ -262,6 +373,13 @@ public final class StreamingCommandParser: @unchecked Sendable {
             return .openApp(unquote(rest))
         case "open_url", "openurl":
             guard !rest.isEmpty else { return nil }
+            if let inRange = rest.range(of: " in ", options: .caseInsensitive) {
+                let urlPart = unquote(String(rest[..<inRange.lowerBound]).trimmingCharacters(in: .whitespaces))
+                let appPart = unquote(String(rest[inRange.upperBound...]).trimmingCharacters(in: .whitespaces))
+                if !urlPart.isEmpty && !appPart.isEmpty {
+                    return .openURLInApp(url: urlPart, app: appPart)
+                }
+            }
             return .openURL(unquote(rest))
         case "done", "finish":
             return .done(summary: unquote(rest).replacingOccurrences(of: "\\n", with: "\n"))
@@ -374,7 +492,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
         return .confirm(milliseconds: max(500, ms), point: pt, reason: reason)
     }
 
-    private func parseDrawing(kind: String, rest: String) -> DesktopAction? {
+    private func parseDrawing(kind: String, rest: String, fallbackInkID: String? = nil) -> DesktopAction? {
         guard let drawKind = DrawingSpec.Kind(rawValue: kind) else { return nil }
 
         // card X,Y [width W] [color #RRGGBB] [id=NAME] [group=NAME] : TITLE | BODY (or just BODY)
@@ -490,7 +608,8 @@ public final class StreamingCommandParser: @unchecked Sendable {
                 i += 1
             }
             guard pts.count >= 2 else { return nil }
-            return .draw(DrawingSpec(id: id, groupID: groupID, kind: .ink, points: pts, colorHex: colorHex, width: width, inkTool: tool))
+            let finalID = id.isEmpty ? (fallbackInkID ?? "") : id
+            return .draw(DrawingSpec(id: finalID, groupID: groupID, kind: .ink, points: pts, colorHex: colorHex, width: width, inkTool: tool))
         }
 
         let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)

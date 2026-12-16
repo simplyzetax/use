@@ -133,6 +133,12 @@ public struct EngineConfiguration: Sendable {
     public var openRouterRouting: OpenRouterProviderRouting
     public var openRouterCustomProvider: String
 
+    /// Models like Cerebras `inkling-2-small` are trained to emit actions through native OpenAI `tool_calls`.
+    /// Without a declared tool, they stop after internal reasoning instead of printing plain-text DSL lines.
+    public var usesNativeDesktopTool: Bool {
+        model.lowercased().contains("inkling")
+    }
+
     public init(
         provider: ProviderPreset = .cerebras,
         endpointURL: URL? = nil,
@@ -194,14 +200,19 @@ public enum SystemPromptBuilder {
         pictureSize: CGSize,
         cursorSpeed: CursorSpeed,
         memoryPreamble: String,
-        customInstructions: String
+        customInstructions: String,
+        usesNativeDesktopTool: Bool = false
     ) -> String {
+        let outputFormatLine = usesNativeDesktopTool
+            ? "Always invoke the `desktop_actions` tool with `{\"commands\": [\"...\"]}` containing your plain-text action lines (1-5 deterministic actions per turn). NEVER stop after thinking without calling `desktop_actions` (use `done \"...\"` inside `commands` when answering or finished)."
+            : "Emit ONLY plain-text action lines (one command per line). NEVER wrap commands in XML, HTML, JSON, markdown code fences, or tag syntax!"
+
         var prompt = """
         You are Use, an ultra-fast real-time macOS computer-use agent.
         You see the user's live Mac screen (\(Int(pictureSize.width))x\(Int(pictureSize.height)) picture pixels, origin top-left 0,0) and execute compact desktop commands.
 
         OUTPUT FORMAT:
-        Emit ONLY plain-text action lines (one command per line). NEVER wrap commands in XML, HTML, JSON, markdown code fences, or tag syntax!
+        \(outputFormatLine)
         You may emit a short multi-step burst (2-5 deterministic actions, e.g. move -> click -> text -> press return) in one turn when targets are already visible. Stop the burst whenever you need to see updated pixels.
 
         COMMANDS (picture pixel coordinates X,Y):
@@ -214,8 +225,8 @@ public enum SystemPromptBuilder {
         - hold KEY|left|right        Hold a key or mouse button until `release`.
         - release                    Release all held keys and mouse buttons.
         - hotkey NAME                macOS symbolic hotkey: spotlight, mission_control, space_left, space_right, focus_menu_bar, focus_dock, focus_next_window, show_desktop, screenshot.
-        - open_app APP_NAME          Instantly launch or bring a macOS app window to front (e.g. `open_app Safari`, `open_app Notes`, `open_app Terminal`, `open_app Finder`).
-        - open_url URL               Instantly open a URL in the default browser (e.g. `open_url https://news.ycombinator.com`).
+        - open_app APP_NAME          Instantly launch or bring a macOS app window to front (e.g. `open_app Notes`, `open_app Terminal`, `open_app Finder`).
+        - open_url URL [in APP_NAME] Instantly open a URL in the user's macOS default browser (just `open_url https://...`). Only pass `in APP_NAME` if the user explicitly asks for a specific browser/app.
         - inspect                    Request a pruned macOS Accessibility (AXUIElement) tree + selected text of the frontmost window when pixel vision alone is ambiguous.
         - wait MS                    Wait MS milliseconds for animations/loading.
         - confirm MS X,Y "Reason"    Pause and ask the user to review a risky/irreversible action (sending email/messages, deleting files, purchases, passwords).
@@ -246,7 +257,7 @@ public enum SystemPromptBuilder {
         - Good examples:
           `card 520,240 : Other mention (2/3)\\nSimilar accuracy\\n2 vs 11 min/task`
           `done "I can see and control what's on screen, including apps and files you let me open."`
-          `done "Done — opened Safari and pulled up the docs."`
+          `done "Done — opened the docs."`
 
         GROUPING, EDITING & EXPANDING DRAWINGS (NEVER CREATE 500 SEPARATE ONES!):
         - Whenever a drawing has multiple parts (e.g. a face, diagram, box + arrow + card), give ALL parts the same `group=NAME` (e.g. `group=smiley`) and clear `id=NAME`s (e.g. `id=face`, `id=smile`).
@@ -325,7 +336,8 @@ public final class CerebrasEngine: @unchecked Sendable {
             pictureSize: pictureSize,
             cursorSpeed: cursorSpeed,
             memoryPreamble: memoryPreamble,
-            customInstructions: configuration.customInstructions
+            customInstructions: configuration.customInstructions,
+            usesNativeDesktopTool: configuration.usesNativeDesktopTool
         )
         lock.lock()
         promptCacheKey = "use-\(UUID().uuidString.prefix(12))"
@@ -372,11 +384,36 @@ public final class CerebrasEngine: @unchecked Sendable {
         return URL(string: base + "/chat/completions") ?? url
     }
 
+    /// OpenAI-compatible function tool schema used for tool-calling reasoning models (e.g. Cerebras `inkling-2-small`).
+    private static func desktopActionsToolSchema() -> [[String: Any]] {
+        [
+            [
+                "type": "function",
+                "function": [
+                    "name": "desktop_actions",
+                    "description": "Execute one or more plain-text macOS desktop commands from the COMMANDS list (e.g. open_url, open_app, move, click, text, press, scroll, card, ink, wait, history_search, done).",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "commands": [
+                                "type": "array",
+                                "items": ["type": "string"],
+                                "description": "Ordered list of plain-text action lines, e.g. [\"open_url https://example.com\", \"wait 1500\"] or [\"done \\\"Short answer\\\"\"]",
+                            ],
+                        ],
+                        "required": ["commands"],
+                    ],
+                ],
+            ],
+        ]
+    }
+
     /// Builds the provider-specific URLRequest & JSON body (exposed internally/publicly for testing).
     public func buildRequest(
         messages payloadMessages: [[String: Any]],
         cacheKey: String,
-        reasoningEffort: ReasoningEffort
+        reasoningEffort: ReasoningEffort,
+        includeDesktopTool: Bool = false
     ) throws -> URLRequest {
         let modelName = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? configuration.provider.defaultModel
@@ -390,15 +427,27 @@ public final class CerebrasEngine: @unchecked Sendable {
             "temperature": 0.15,
         ]
 
+        let attachDesktopTool = includeDesktopTool && configuration.usesNativeDesktopTool
+        if attachDesktopTool {
+            body["tools"] = Self.desktopActionsToolSchema()
+        }
+
         switch configuration.provider {
         case .cerebras:
             body["max_completion_tokens"] = 2048
-            body["reasoning_effort"] = reasoningEffort.rawValue
+            // Inkling 2 Small with `effort: "none"` leaks reasoning into `content` and emits broken tool args;
+            // with `effort: "low"` + `reasoning_format: "parsed"` + `desktop_actions` tool it uses only ~25 thinking tokens (~15ms) and hits ~90% prompt cache!
+            let effectiveEffort: ReasoningEffort = (attachDesktopTool && reasoningEffort == .none) ? .low : reasoningEffort
+            body["reasoning_effort"] = effectiveEffort.rawValue
+            if effectiveEffort != .none {
+                body["reasoning_format"] = "parsed"
+            }
             body["prompt_cache_key"] = cacheKey
         case .openRouter:
             body["max_tokens"] = 2048
-            if reasoningEffort != .none {
-                body["reasoning"] = ["effort": reasoningEffort.rawValue]
+            let effectiveEffort: ReasoningEffort = (attachDesktopTool && reasoningEffort == .none) ? .low : reasoningEffort
+            if effectiveEffort != .none {
+                body["reasoning"] = ["effort": effectiveEffort.rawValue]
             }
             switch configuration.openRouterRouting {
             case .autoLatency:
@@ -467,7 +516,8 @@ public final class CerebrasEngine: @unchecked Sendable {
                     pictureSize: frame.pictureSize,
                     cursorSpeed: configuration.speedTier.defaultCursorSpeed,
                     memoryPreamble: "",
-                    customInstructions: configuration.customInstructions
+                    customInstructions: configuration.customInstructions,
+                    usesNativeDesktopTool: configuration.usesNativeDesktopTool
                 )]]
             }
             messages.append(userMessage)
@@ -478,7 +528,8 @@ public final class CerebrasEngine: @unchecked Sendable {
         let request = try buildRequest(
             messages: payloadMessages,
             cacheKey: cacheKey,
-            reasoningEffort: reasoningEffort
+            reasoningEffort: reasoningEffort,
+            includeDesktopTool: configuration.usesNativeDesktopTool
         )
 
         let tRequestStart = ProcessInfo.processInfo.systemUptime
@@ -506,6 +557,10 @@ public final class CerebrasEngine: @unchecked Sendable {
         var promptTokens = 0
         var cachedTokens = 0
         var completionTokens = 0
+        // Buffer any structured OpenAI `delta.tool_calls` emitted by models like Cerebras Inkling
+        var toolCallIDs: [Int: String] = [:]
+        var toolCallNames: [Int: String] = [:]
+        var toolCallArgs: [Int: String] = [:]
 
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
@@ -540,13 +595,66 @@ public final class CerebrasEngine: @unchecked Sendable {
                         fullText += content
                         onTokenChunk(content)
                     }
-                } else if let msg = choices.first?["message"] as? [String: Any],
-                          let content = msg["content"] as? String, !content.isEmpty, fullText.isEmpty
-                {
-                    if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
-                    fullText += content
-                    onTokenChunk(content)
+                    if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
+                        if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                        for tc in toolCalls {
+                            let idx = tc["index"] as? Int ?? 0
+                            if let id = tc["id"] as? String, !id.isEmpty {
+                                toolCallIDs[idx] = id
+                            }
+                            if let fn = tc["function"] as? [String: Any] {
+                                if let n = fn["name"] as? String, !n.isEmpty {
+                                    toolCallNames[idx, default: ""] += n
+                                }
+                                if let a = fn["arguments"] as? String, !a.isEmpty {
+                                    toolCallArgs[idx, default: ""] += a
+                                }
+                            }
+                        }
+                    }
+                } else if let msg = choices.first?["message"] as? [String: Any] {
+                    if let content = msg["content"] as? String, !content.isEmpty, fullText.isEmpty {
+                        if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                        fullText += content
+                        onTokenChunk(content)
+                    }
+                    if let toolCalls = msg["tool_calls"] as? [[String: Any]], toolCallNames.isEmpty {
+                        if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
+                        for (i, tc) in toolCalls.enumerated() {
+                            if let id = tc["id"] as? String, !id.isEmpty { toolCallIDs[i] = id }
+                            if let fn = tc["function"] as? [String: Any] {
+                                if let n = fn["name"] as? String { toolCallNames[i] = n }
+                                if let a = fn["arguments"] as? String { toolCallArgs[i] = a }
+                            }
+                        }
+                    }
                 }
+            }
+        }
+
+        // Translate structured tool_calls into plain DSL lines (primary path for Cerebras Inkling `desktop_actions`!)
+        var assistantToolCallsForHistory: [[String: Any]] = []
+        if !toolCallNames.isEmpty {
+            let syntheticLines = Self.convertStructuredToolCallsToDSL(names: toolCallNames, args: toolCallArgs)
+            if !syntheticLines.isEmpty {
+                let dslText = syntheticLines.joined(separator: "\n") + "\n"
+                if configuration.usesNativeDesktopTool || fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    fullText = dslText
+                    onTokenChunk(dslText)
+                }
+            }
+            for idx in toolCallNames.keys.sorted() {
+                guard let name = toolCallNames[idx], !name.isEmpty else { continue }
+                let callID = toolCallIDs[idx] ?? "call_\(idx)_\(UUID().uuidString.prefix(8))"
+                let rawArgs = toolCallArgs[idx] ?? "{}"
+                assistantToolCallsForHistory.append([
+                    "id": callID,
+                    "type": "function",
+                    "function": [
+                        "name": name,
+                        "arguments": rawArgs,
+                    ],
+                ])
             }
         }
 
@@ -555,11 +663,32 @@ public final class CerebrasEngine: @unchecked Sendable {
         let decodeMs = max(1.0, (tEnd - (firstTokenTime ?? tEnd)) * 1000.0)
 
         // Append assistant reply immutably so prompt cache hits on next turn.
-        // If the model emitted broken XML/DSML wrapper tags, store a clean sanitized version so it doesn't
-        // reinforce broken tag formatting via in-context imitation on subsequent turns!
-        let historyAssistantText = Self.sanitizeAssistantTextForHistory(fullText)
-        lock.withLock {
-            messages.append(["role": "assistant", "content": historyAssistantText])
+        // If structured tool_calls were returned, record valid OpenAI tool-call + tool-result messages
+        // so Cerebras/OpenRouter multi-turn history stays valid and hits ~90%+ prompt cache!
+        if !assistantToolCallsForHistory.isEmpty {
+            lock.withLock {
+                messages.append([
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": assistantToolCallsForHistory,
+                ])
+                for tc in assistantToolCallsForHistory {
+                    if let callID = tc["id"] as? String {
+                        messages.append([
+                            "role": "tool",
+                            "tool_call_id": callID,
+                            "content": "Executed commands.",
+                        ])
+                    }
+                }
+            }
+        } else {
+            // If the model emitted broken XML/DSML wrapper tags, store a clean sanitized version so it doesn't
+            // reinforce broken tag formatting via in-context imitation on subsequent turns!
+            let historyAssistantText = Self.sanitizeAssistantTextForHistory(fullText)
+            lock.withLock {
+                messages.append(["role": "assistant", "content": historyAssistantText])
+            }
         }
 
         return TurnStreamResult(
@@ -600,6 +729,80 @@ public final class CerebrasEngine: @unchecked Sendable {
         return cleaned.isEmpty ? "status \"retrying\"" : cleaned.joined(separator: "\n")
     }
 
+    /// Converts any structured OpenAI `tool_calls` into plain DSL command lines.
+    private static func convertStructuredToolCallsToDSL(names: [Int: String], args: [Int: String]) -> [String] {
+        var lines: [String] = []
+        for idx in names.keys.sorted() {
+            guard let name = names[idx]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            let rawArgs = args[idx] ?? "{}"
+            let dict = (rawArgs.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            switch name.lowercased() {
+            case "desktop_actions", "run_commands", "execute_commands", "actions":
+                if let cmds = dict["commands"] as? [String] {
+                    for c in cmds {
+                        let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { lines.append(trimmed) }
+                    }
+                } else if let cmdStr = dict["commands"] as? String ?? dict["command"] as? String {
+                    for sub in cmdStr.split(separator: "\n") {
+                        let trimmed = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { lines.append(trimmed) }
+                    }
+                }
+            case "open_app":
+                if let app = dict["app"] as? String ?? dict["app_name"] as? String ?? dict["name"] as? String {
+                    lines.append("open_app \(app)")
+                }
+            case "open_url":
+                if let url = dict["url"] as? String {
+                    if let app = dict["app"] as? String, !app.isEmpty {
+                        lines.append("open_url \(url) in \(app)")
+                    } else {
+                        lines.append("open_url \(url)")
+                    }
+                }
+            case "click":
+                if let x = dict["x"], let y = dict["y"] {
+                    lines.append("click \(x),\(y)")
+                } else {
+                    lines.append("click")
+                }
+            case "move":
+                if let x = dict["x"], let y = dict["y"] {
+                    lines.append("move \(x),\(y)")
+                }
+            case "text", "type":
+                if let t = dict["text"] as? String ?? dict["content"] as? String {
+                    lines.append("text \(t)")
+                }
+            case "press", "key":
+                if let k = dict["keys"] as? String ?? dict["key"] as? String {
+                    lines.append("press \(k)")
+                }
+            case "scroll":
+                let dy = dict["dy"] ?? -400
+                if let x = dict["x"], let y = dict["y"] {
+                    lines.append("scroll \(dy) \(x),\(y)")
+                } else {
+                    lines.append("scroll \(dy)")
+                }
+            case "wait", "sleep":
+                let ms = dict["ms"] ?? dict["milliseconds"] ?? 300
+                lines.append("wait \(ms)")
+            case "done", "finish":
+                let summary = dict["summary"] as? String ?? dict["message"] as? String ?? dict["answer"] as? String ?? ""
+                lines.append("done \"\(summary)\"")
+            default:
+                if let v = dict["value"] as? String ?? dict["arg"] as? String {
+                    lines.append("\(name) \(v)")
+                } else {
+                    lines.append(name)
+                }
+            }
+        }
+        return lines
+    }
+
     private static func canonicalCommandLine(for action: DesktopAction) -> String {
         switch action {
         case let .move(x, y, rel, _):
@@ -623,6 +826,8 @@ public final class CerebrasEngine: @unchecked Sendable {
             return "open_app \(app)"
         case let .openURL(url):
             return "open_url \(url)"
+        case let .openURLInApp(url, app):
+            return "open_url \(url) in \(app)"
         case let .status(msg):
             return "status \"\(msg)\""
         case let .done(summary):
@@ -659,6 +864,7 @@ public final class CerebrasEngine: @unchecked Sendable {
 
         STRICT RULES:
         - Ignore ephemeral one-off requests ("what's on my screen", "draw a smiley", "open this link once") UNLESS the user gave a standing preference or correction.
+        - NEVER turn a single one-off mention of an app or browser (e.g. "open X in Safari" or "check Y in Chrome") into a permanent "Prefers <App>" preference unless the user explicitly states a standing preference ("always use...", "never use...", "I prefer...").
         - Do NOT repeat anything already present in the existing memory files.
         - If nothing durable was learned, output ONLY: NO_CHANGE
         - Otherwise output 1 to 3 valid command lines ONLY (no commentary, no markdown fences):

@@ -450,4 +450,82 @@ final class UseTests: XCTestCase {
         let exported = try recorder.exportRecentBundle(limit: 5, to: exportDest)
         XCTAssertTrue(FileManager.default.fileExists(atPath: exported.appendingPathComponent("all-threads-report.md").path))
     }
+
+    func testOptimisticStreamingDoneInkCursorPrefetchAndOpenURLInApp() {
+        let parser = StreamingCommandParser()
+
+        // 1. open_url ... in Safari
+        XCTAssertEqual(
+            parser.parseCompletedLine("open_url https://console.groq.com/docs/models in Safari"),
+            .openURLInApp(url: "https://console.groq.com/docs/models", app: "Safari")
+        )
+
+        // 2. Speculative cursor pre-flight mid-line (before \n!)
+        let movePartial = parser.feed("click left 940,600 ")
+        XCTAssertTrue(movePartial.contains {
+            if case let .prefetchCursor(pt) = $0.operation { return pt == CGPoint(x: 940, y: 600) }
+            return false
+        })
+        _ = parser.feed("\n")
+
+        // 3. Live streaming ink vertices mid-line (before \n!)
+        let inkPartial = parser.feed("ink pen red size 5 100,100 150,120 ")
+        XCTAssertTrue(inkPartial.contains {
+            if case let .previewDrawing(spec) = $0.operation { return spec.kind == .ink && spec.points.count == 2 }
+            return false
+        })
+        let inkMore = parser.feed("200,140 ")
+        XCTAssertTrue(inkMore.contains {
+            if case let .previewDrawing(spec) = $0.operation { return spec.kind == .ink && spec.points.count == 3 }
+            return false
+        })
+        _ = parser.feed("\n")
+
+        // 4. Live streaming `done "..."` character deltas before \n!
+        let d1 = parser.feed("done \"Hi ")
+        XCTAssertTrue(d1.contains { $0.operation == .begin(commandType: "done") })
+        let d2 = parser.feed("there!\"\n")
+        let streamedChars = (d1 + d2).compactMap { upd -> String? in
+            if case let .delta(s) = upd.operation { return s }
+            return nil
+        }.joined()
+        XCTAssertEqual(streamedChars, "Hi there!")
+        XCTAssertTrue(d2.contains { $0.operation == .ready(.done(summary: "Hi there!")) })
+
+        // 5. Fastest mode uses effort:none on Turn 1 for plain-text DSL models
+        XCTAssertEqual(SpeedTier.fastest.planningReasoningEffort, .none)
+    }
+
+    func testInklingNativeDesktopToolPayload() throws {
+        // Inkling 2 Small on Cerebras attaches `desktop_actions` tool + upgrades `effort:none` -> `low` + `reasoning_format:parsed`
+        let inklingCfg = EngineConfiguration(provider: .cerebras, apiKey: "test-key", model: "inkling-2-small")
+        XCTAssertTrue(inklingCfg.usesNativeDesktopTool)
+        let inklingEngine = CerebrasEngine(configuration: inklingCfg)
+        let req = try inklingEngine.buildRequest(
+            messages: [["role": "user", "content": "hi"]],
+            cacheKey: "k1",
+            reasoningEffort: .none,
+            includeDesktopTool: true
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(json["reasoning_effort"] as? String, "low")
+        XCTAssertEqual(json["reasoning_format"] as? String, "parsed")
+        let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, 1)
+        let fn = try XCTUnwrap(tools.first?["function"] as? [String: Any])
+        XCTAssertEqual(fn["name"] as? String, "desktop_actions")
+
+        // Non-Inkling models stay on plain-text DSL without attaching tools
+        let orCfg = EngineConfiguration(provider: .openRouter, apiKey: "test-key", model: "meta/muse-ember-1.1")
+        XCTAssertFalse(orCfg.usesNativeDesktopTool)
+        let orEngine = CerebrasEngine(configuration: orCfg)
+        let orReq = try orEngine.buildRequest(
+            messages: [["role": "user", "content": "hi"]],
+            cacheKey: "k2",
+            reasoningEffort: .none,
+            includeDesktopTool: true
+        )
+        let orJson = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(orReq.httpBody)) as? [String: Any])
+        XCTAssertNil(orJson["tools"])
+    }
 }

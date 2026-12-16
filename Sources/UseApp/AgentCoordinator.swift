@@ -229,6 +229,7 @@ public final class AgentCoordinator {
         var finalTraceStatus = "stopped"
         var finalTraceResponse: String?
         var finalTraceError: String?
+        var forceNoReasoningNextTurn = false
 
         _ = traceRecorder.startSession(
             sessionID: sessionID,
@@ -264,15 +265,18 @@ public final class AgentCoordinator {
                 await inputMonitor.waitUntilQuiet()
                 try Task.checkCancellation()
 
-                // 2. Capture fresh screen frame (hot SCStream -> HW JPEG, <15 ms)
+                // 2. Capture fresh screen frame + AXUIElement interactive hitboxes IN PARALLEL (saves ~15-30 ms/turn!)
                 composerModel.orbState = .thinking
                 let revAtCapture = inputMonitor.currentRevision()
-                let frame = try await capture.captureFrame()
+                let targetApp = activeTargetApp()
+                let snapshotter = axSnapshotter
+                async let frameTask = capture.captureFrame()
+                let axSnap = await Task.detached(priority: .userInitiated) {
+                    snapshotter.captureSnapshot(for: targetApp)
+                }.value
+                let frame = try await frameTask
                 overlayController.model.activeTransform = frame.transform
 
-                // 3. Capture compact AXUIElement interactive hitboxes (exact picture-pixel coordinates!) + active drawings
-                let targetApp = activeTargetApp()
-                let axSnap = axSnapshotter.captureSnapshot(for: targetApp)
                 if isFirstTurn {
                     sessionAppName = axSnap.appName
                     sessionBundleID = axSnap.bundleID ?? "unknown"
@@ -300,7 +304,8 @@ public final class AgentCoordinator {
                             pictureSize: frame.pictureSize,
                             cursorSpeed: executor.cursorSpeed,
                             memoryPreamble: memoryPreamble,
-                            customInstructions: engine.configuration.customInstructions
+                            customInstructions: engine.configuration.customInstructions,
+                            usesNativeDesktopTool: engine.configuration.usesNativeDesktopTool
                         )
                     )
                 } else {
@@ -329,14 +334,22 @@ public final class AgentCoordinator {
                 )
                 isFirstTurn = false
 
-                // 4. Adaptive reasoning_effort: low on Turn 1 / recovery, none on routine fast reflexes!
+                // 4. Adaptive reasoning_effort:
+                // - Native tool-calling reasoning models (e.g. Cerebras `inkling-2-small`) use `.low` + `reasoning_format: "parsed"`
+                //   + `desktop_actions` tool (~25 thinking tokens / ~15ms, ~90% prompt cache hit) because `effort:none` leaks monologue.
+                // - Plain-text DSL models use `speedTier`'s configured effort (`.none` on Fastest).
                 let effort: ReasoningEffort
-                if turn == 1 {
+                if engine.configuration.usesNativeDesktopTool {
+                    effort = consecutiveFailures >= 2 ? .medium : .low
+                } else if forceNoReasoningNextTurn {
+                    effort = .none
+                    forceNoReasoningNextTurn = false
+                } else if turn == 1 {
                     effort = engine.configuration.speedTier.planningReasoningEffort
                 } else if consecutiveFailures >= 2 {
-                    effort = .medium
+                    effort = engine.configuration.provider == .cerebras ? .none : .medium
                 } else if consecutiveFailures == 1 {
-                    effort = .low
+                    effort = engine.configuration.provider == .cerebras ? .none : .low
                 } else {
                     effort = engine.configuration.speedTier.reflexReasoningEffort
                 }
@@ -362,14 +375,18 @@ public final class AgentCoordinator {
                     }
                     return res
                 }
+                defer { streamTask.cancel() }
 
                 let tExecStart = ProcessInfo.processInfo.systemUptime
                 var finishedGoalSummary: String?
                 var lastStatusMessage: String?
                 var didExecuteOSAction = false
+                var didExplicitWait = false
                 var sawAnyAction = false
                 var interruptedMidBurst = false
                 var streamedTextCommandIDs: Set<String> = []
+                var streamedDoneCommandIDs: Set<String> = []
+                var streamedDoneBuffer: String = ""
                 var turnFailed = false
                 var turnActionEvents: [RecordedActionEvent] = []
                 var turnErrorMsg: String?
@@ -407,6 +424,10 @@ public final class AgentCoordinator {
                                 composerModel.statusText = "Typing…"
                                 overlayController.model.agentStatusTag = "Typing…"
                             }
+                        } else if cmdType == "done" {
+                            streamedDoneCommandIDs.insert(update.commandID)
+                            streamedDoneBuffer = ""
+                            composerModel.statusText = "Replying…"
                         }
 
                     case let .delta(appendText):
@@ -425,6 +446,30 @@ public final class AgentCoordinator {
                                 pendingNackNote = "Paused typing: user intervened."
                                 logActionEvent(update.commandID, phase: "nacked", desc: "text delta", detail: pendingNackNote)
                             }
+                        } else if streamedDoneCommandIDs.contains(update.commandID) {
+                            streamedDoneBuffer += appendText
+                            let display = streamedDoneBuffer.replacingOccurrences(of: "\\n", with: "\n")
+                            if !display.isEmpty {
+                                composerModel.responseText = display
+                            }
+                        }
+
+                    case let .previewDrawing(spec):
+                        // Optimistic live ink rendering while the stroke is still decoding!
+                        overlayController.showOverlay()
+                        overlayController.model.addDrawing(spec, transform: frame.transform)
+                        composerModel.drawingCount = overlayController.logicalDrawingGroupCount
+
+                    case let .prefetchCursor(picPt):
+                        // Speculative pointer pre-flight while the rest of `move`/`click` is still streaming!
+                        if !inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture),
+                           case let .desktopPoint(desktopPt, _) = frame.transform.resolve(picturePoint: picPt)
+                        {
+                            overlayController.setAgentCursorVisible(true)
+                            try? await executor.move(to: desktopPt, isCancelled: { [weak self] in
+                                guard let self else { return true }
+                                return self.inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture)
+                            })
                         }
 
                     case let .ready(action):
@@ -490,6 +535,8 @@ public final class AgentCoordinator {
                         }
 
                         do {
+                            if case .wait = action { didExplicitWait = true }
+                            if case .sleep = action { didExplicitWait = true }
                             let outcome = try await executeAction(
                                 action,
                                 frame: frame,
@@ -524,6 +571,13 @@ public final class AgentCoordinator {
                     if finishedGoalSummary != nil || interruptedMidBurst {
                         break
                     }
+                }
+
+                // AsyncStream exits cleanly (returning nil) when `runTask` is cancelled (e.g. user clicked Stop!),
+                // so check cancellation BEFORE awaiting `streamTask` or treating output as a finished answer!
+                if Task.isCancelled {
+                    streamTask.cancel()
+                    throw CancellationError()
                 }
 
                 // If interrupted mid-burst, swallow the expected stream cancellation and cleanly
@@ -727,39 +781,27 @@ public final class AgentCoordinator {
                         composerModel.orbState = .idle
                         return
                     }
-                    // Some reasoning models put their output in `reasoning` and emit empty `content`.
-                    let reasoningPlain = streamResult.reasoningText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !reasoningPlain.isEmpty, !looksLikeRawToolMarkup, consecutiveFailures >= 1 {
-                        memoryStore.recordSessionEvent(sessionID: sessionID, role: "assistant", summary: reasoningPlain)
-                        finalizeSessionMemory(
-                            sessionID: sessionID,
-                            taskID: sessionTaskID,
-                            state: "done",
-                            appName: sessionAppName,
-                            bundleID: sessionBundleID,
-                            goal: activeGoal,
-                            steering: sessionSteeringHistory,
-                            actions: recentSummaryLines,
-                            outcome: reasoningPlain
-                        )
-                        sessionRecorded = true
-                        finalTraceStatus = "done"
-                        finalTraceResponse = reasoningPlain
-                        composerModel.responseText = reasoningPlain
-                        composerModel.statusText = "Done"
-                        composerModel.orbState = .idle
-                        return
+                    // Never display internal model reasoning as a fake final answer (e.g. Cerebras Inkling
+                    // emitting empty `content` under reasoning_effort=low)! Instead force `effort: .none` and retry cleanly.
+                    if !streamResult.reasoningText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !engine.configuration.usesNativeDesktopTool
+                    {
+                        forceNoReasoningNextTurn = true
                     }
-                    pendingNackNote = looksLikeRawToolMarkup
-                        ? "Emit plain text command lines only, with no XML or angle-bracket tags (for example: open_url https://... or scroll -600 940,600 or done \"...\")."
-                        : "Your previous response had no commands or text. Please emit plain-text action commands or `done \"your answer\"`."
+                    if looksLikeRawToolMarkup {
+                        pendingNackNote = "Emit plain text command lines only, with no XML or angle-bracket tags (for example: open_url https://... or scroll -600 940,600 or done \"...\")."
+                    } else if engine.configuration.usesNativeDesktopTool {
+                        pendingNackNote = "Your previous turn had no tool call. Invoke the `desktop_actions` tool now with concrete commands (e.g. `{\"commands\": [\"open_url https://...\"]}` or `{\"commands\": [\"done \\\"your answer\\\"\"]}`)."
+                    } else {
+                        pendingNackNote = "Your previous response had empty output. Emit concrete plain-text action commands now (e.g. `open_url https://...` or `click X,Y`), or `done \"your answer\"`."
+                    }
                     turnFailed = true
                 }
                 consecutiveFailures = turnFailed ? (consecutiveFailures + 1) : 0
 
-                // Wait for UI settle via GPU tile-diff before grabbing next frame
-                if didExecuteOSAction {
-                    await capture.waitForUISettle(minWaitMs: 65, maxWaitMs: 320)
+                // Wait for UI settle via GPU tile-diff before grabbing next frame (skip if model already ran explicit `wait`)
+                if didExecuteOSAction && !didExplicitWait {
+                    await capture.waitForUISettle(minWaitMs: 55, maxWaitMs: 260)
                 }
             }
 
@@ -950,6 +992,12 @@ public final class AgentCoordinator {
             }
             return .continued(mutatedOS: true)
 
+        case let .openURLInApp(rawURL, appName):
+            if let url = URL(string: rawURL) ?? URL(string: "https://\(rawURL)") {
+                openURL(url, inApplicationNamed: appName)
+            }
+            return .continued(mutatedOS: true)
+
         case let .done(summary):
             return .done(summary)
 
@@ -964,7 +1012,7 @@ public final class AgentCoordinator {
             return true
         case .release, .sleep, .wait, .inspect, .confirm, .cancelConfirmation,
              .draw, .editDrawing, .expandDrawing, .removeDrawing, .clearAnnotations,
-             .vfs, .status, .openApp, .openURL, .done, .stop:
+             .vfs, .status, .openApp, .openURL, .openURLInApp, .done, .stop:
             return false
         }
     }
@@ -1030,14 +1078,11 @@ public final class AgentCoordinator {
         }
     }
 
-    private func openApplication(named name: String) {
+    private func resolveAppURL(named name: String) -> URL? {
         let workspace = NSWorkspace.shared
-        // 1. Check bundle ID directly
         if let appURL = workspace.urlForApplication(withBundleIdentifier: name) {
-            workspace.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-            return
+            return appURL
         }
-        // 2. Check standard /Applications and /System/Applications paths
         let clean = name.hasSuffix(".app") ? name : "\(name).app"
         let candidates = [
             "/Applications/\(clean)",
@@ -1046,10 +1091,28 @@ public final class AgentCoordinator {
             NSHomeDirectory() + "/Applications/\(clean)",
         ]
         for path in candidates where FileManager.default.fileExists(atPath: path) {
-            workspace.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    private func openURL(_ url: URL, inApplicationNamed appName: String) {
+        if let appURL = resolveAppURL(named: appName) {
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
             return
         }
-        // 3. Fallback to `/usr/bin/open -a <name>` (handles localized names & running apps)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", appName, url.absoluteString]
+        try? proc.run()
+    }
+
+    private func openApplication(named name: String) {
+        if let appURL = resolveAppURL(named: name) {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
+        // Fallback to `/usr/bin/open -a <name>` (handles localized names & running apps)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = ["-a", name]

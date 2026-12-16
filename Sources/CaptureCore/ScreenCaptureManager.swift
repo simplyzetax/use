@@ -72,15 +72,15 @@ public enum CaptureError: Error, LocalizedError {
 /// - Hardware-accelerated Metal/CoreImage scaling + JPEG encoding + fast tile-diff settle detection
 public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStreamOutput, SCStreamDelegate {
     public struct Configuration: Sendable {
-        public var maxLongEdge: CGFloat = 1280
-        public var jpegQuality: CGFloat = 0.80
+        public var maxLongEdge: CGFloat = 1080
+        public var jpegQuality: CGFloat = 0.68
         public var includeOwnUI: Bool = false
         public var compositeCursor: Bool = true
         public var streamFPS: Int = 15
 
         public init(
-            maxLongEdge: CGFloat = 1280,
-            jpegQuality: CGFloat = 0.80,
+            maxLongEdge: CGFloat = 1080,
+            jpegQuality: CGFloat = 0.68,
             includeOwnUI: Bool = false,
             compositeCursor: Bool = true,
             streamFPS: Int = 15

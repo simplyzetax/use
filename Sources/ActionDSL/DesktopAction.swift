@@ -34,7 +34,7 @@ public enum SpeedTier: String, CaseIterable, Codable, Sendable {
 
     public var planningReasoningEffort: ReasoningEffort {
         switch self {
-        case .fastest: return .low
+        case .fastest: return .none
         case .balanced: return .low
         case .careful: return .medium
         }
@@ -392,6 +392,7 @@ public enum DesktopAction: Sendable, Equatable {
     case status(String)
     case openApp(String)
     case openURL(String)
+    case openURLInApp(url: String, app: String)
     case done(summary: String)
     case stop(reason: String?)
 
@@ -456,6 +457,8 @@ public enum DesktopAction: Sendable, Equatable {
             return "Open \(app)"
         case let .openURL(url):
             return "Open \(url)"
+        case let .openURLInApp(url, app):
+            return "Open \(url) in \(app)"
         case let .done(summary):
             return summary.isEmpty ? "Done" : summary
         case let .stop(reason):
@@ -470,6 +473,8 @@ public struct StreamingCommandUpdate: Sendable, Equatable {
     public enum Operation: Sendable, Equatable {
         case begin(commandType: String)
         case delta(appendText: String)
+        case previewDrawing(DrawingSpec)
+        case prefetchCursor(CGPoint)
         case ready(DesktopAction)
         case cancelled(reason: String)
     }
