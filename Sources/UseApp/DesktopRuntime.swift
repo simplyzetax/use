@@ -83,6 +83,11 @@ final class DesktopRuntime {
                         }
                     }
                     if matched, app.isActive {
+                        if kind == .app {
+                            // Give WindowServer / Space switch a moment to visually paint the activated app
+                            // before the next turn captures its screenshot.
+                            _ = try? await capture.waitForUISettle(since: baseline ?? capture.baseline(), maxWaitMs: 380, firstChange: true)
+                        }
                         detail = "Verified \(command.description)"
                         return
                     }

@@ -607,11 +607,11 @@ public final class SQLiteMemoryStore: @unchecked Sendable {
         var includedPaths: Set<String> = []
 
         if let prefs = readNote(path: "preferences.md")?.content, !prefs.isEmpty {
-            sections.append("### User Preferences (preferences.md)\n\(String(prefs.prefix(1200)))")
+            sections.append("### User Preferences (preferences.md)\n\(Self.clipAtLineBoundary(prefs, maxChars: 1200))")
             includedPaths.insert("preferences.md")
         }
         if let mem = readNote(path: "memory.md")?.content, !mem.isEmpty {
-            sections.append("### Persistent Memory (memory.md)\n\(String(mem.prefix(1400)))")
+            sections.append("### Persistent Memory (memory.md)\n\(Self.clipAtLineBoundary(mem, maxChars: 1400))")
             includedPaths.insert("memory.md")
         }
 
@@ -619,7 +619,7 @@ public final class SQLiteMemoryStore: @unchecked Sendable {
         if let appPath = appNotePath(appName: appName, bundleID: bundleID),
            let appNote = readNote(path: appPath), !appNote.content.isEmpty
         {
-            sections.append("### Learned App Notes (\(appPath))\n\(String(appNote.content.prefix(700)))")
+            sections.append("### Learned App Notes (\(appPath))\n\(Self.clipAtLineBoundary(appNote.content, maxChars: 700))")
             includedPaths.insert(appPath)
         }
 
@@ -627,16 +627,16 @@ public final class SQLiteMemoryStore: @unchecked Sendable {
         if let goal, !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let noteHits = searchNotes(query: goal, limit: 4).filter { !includedPaths.contains($0.path) }.prefix(2)
             for hit in noteHits {
-                sections.append("### Related Note (\(hit.path))\n\(String(hit.content.prefix(450)))")
+                sections.append("### Related Note (\(hit.path))\n\(Self.clipAtLineBoundary(hit.content, maxChars: 450))")
                 includedPaths.insert(hit.path)
             }
 
             let historyHits = searchHistory(query: goal, limit: 2)
             if !historyHits.isEmpty {
                 let compact = historyHits.map { h -> String in
-                    var line = "- [\(h.appName)] Goal: \"\(String(h.goal.prefix(90)))\" -> \(String(h.outcome.prefix(120)))"
+                    var line = "- [\(h.appName)] Goal: \"\(Self.clipAtWordBoundary(h.goal, maxChars: 90))\" -> \(Self.clipAtWordBoundary(h.outcome, maxChars: 120))"
                     if !h.steering.isEmpty {
-                        line += " (User feedback: \(String(h.steering.prefix(90))))"
+                        line += " (User feedback: \(Self.clipAtWordBoundary(h.steering, maxChars: 90)))"
                     }
                     return line
                 }.joined(separator: "\n")
@@ -650,6 +650,35 @@ public final class SQLiteMemoryStore: @unchecked Sendable {
         }
 
         return sections.joined(separator: "\n\n")
+    }
+
+    /// Keeps complete lines up to `maxChars` so notes never end mid-word (`...before dec`).
+    private static func clipAtLineBoundary(_ text: String, maxChars: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars else { return trimmed }
+        var kept: [String] = []
+        var total = 0
+        for rawLine in trimmed.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let cost = line.count + (kept.isEmpty ? 0 : 1)
+            if total + cost > maxChars {
+                if kept.isEmpty { return clipAtWordBoundary(line, maxChars: maxChars) }
+                break
+            }
+            kept.append(line)
+            total += cost
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    private static func clipAtWordBoundary(_ text: String, maxChars: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars else { return trimmed }
+        let prefix = String(trimmed.prefix(maxChars))
+        if let space = prefix.lastIndex(where: \.isWhitespace), prefix.distance(from: prefix.startIndex, to: space) >= maxChars / 2 {
+            return String(prefix[..<space]) + "…"
+        }
+        return prefix + "…"
     }
 
     public func appNotePath(appName: String?, bundleID: String?) -> String? {

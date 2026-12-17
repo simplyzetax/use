@@ -70,7 +70,7 @@ public struct TurnRoute: Sendable {
     public let effort: ReasoningEffort
     public let reason: String
 
-    public init(_ config: EngineConfiguration, turn: Int, failures: Int, loop: Bool, goal: String, dialog: Bool, noChange: Bool = false) {
+    public init(_ config: EngineConfiguration, turn: Int, failures: Int, loop: Bool, goal: String, dialog: Bool, noChange: Bool = false, gameplay: Bool = false) {
         let complex = goal.count > 240 || goal.range(of: #"\b(analys\w*|vergleich\w*|compare|investigate|debug|plan\w*|optimi\w*|besser|schöner|design\w*|format\w*|styl\w*|gestalt\w*|erstell\w*|create|improve|beautif\w*|organiz\w*)\b"#,
             options: [.regularExpression, .caseInsensitive]) != nil
         let recovery = config.recoveryModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,6 +79,7 @@ public struct TurnRoute: Sendable {
         model = escalate ? recovery : config.model
         if escalate { effort = .high; reason = "recovery model" }
         else if config.automaticRouting && (failures >= 2 || loop) { effort = .high; reason = "stalled" }
+        else if config.automaticRouting && gameplay { effort = .medium; reason = "gameplay" }
         else if config.automaticRouting && (failures == 1 || noChange || dialog || (turn == 1 && complex)) {
             effort = .low; reason = noChange ? "reassess" : (dialog ? "dialog" : "planning")
         } else {

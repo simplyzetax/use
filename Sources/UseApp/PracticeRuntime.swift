@@ -11,6 +11,7 @@ final class PracticeRuntime {
     private var history = PracticeHistory()
     private var control = ContinuousControl()
     private var readings = ControlReadouts()
+    private var rememberedHints: [String] = []
     private var observedWindow: (pid_t, Int, String?)?
 
     func observe(_ snap: AccessibilitySnapshot, app: NSRunningApplication?, capture: ScreenCaptureManager) async -> String {
@@ -20,12 +21,48 @@ final class PracticeRuntime {
             readings = ControlReadouts()
             control = ContinuousControl()
             history = PracticeHistory()
+            rememberedHints = []
             observedWindow = (app.processIdentifier, root.id, snap.windowTitle)
         }
-        let labels = root.visibleText(in:bounds)
-        let vision = await Task.detached(priority:.userInitiated) { capture.visibleLabels(in:bounds) }.value
+        let labels = root.visibleText(in: bounds)
+        let buttonLabels = Set(root.visibleText(in: bounds, buttonsOnly: true).map { $0.lowercased() })
+        let vision = await Task.detached(priority: .userInitiated) { capture.visibleLabels(in: bounds) }.value
         guard app.isActive, !Task.isCancelled else { return "" }
-        return readings.observe(labels + vision)
+        let all = labels + vision
+        var parts: [String] = []
+        let numeric = readings.observe(all)
+        if !numeric.isEmpty { parts.append(numeric) }
+
+        // Surface concise non-button window text (instructions, HUD cues, coaching tips)
+        // and retain multi-word instruction/hint lines so they survive screenshot pruning.
+        var seen = Set<String>()
+        var visibleLines: [String] = []
+        var visibleChars = 0
+        for raw in all {
+            let clean = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard clean.count >= 2, clean.count <= 180 else { continue }
+            let key = clean.lowercased()
+            guard !buttonLabels.contains(key), seen.insert(key).inserted else { continue }
+            if visibleChars + clean.count + 3 <= 360 {
+                visibleLines.append(clean)
+                visibleChars += clean.count + 3
+            }
+            let words = clean.split(separator: " ").count
+            if words >= 4, clean.count >= 20, clean.contains(where: \.isLetter),
+               !rememberedHints.contains(where: { $0.lowercased() == key })
+            {
+                rememberedHints.append(clean)
+                if rememberedHints.count > 6 { rememberedHints.removeFirst() }
+            }
+        }
+        if !visibleLines.isEmpty {
+            parts.append("Visible window text: " + visibleLines.joined(separator: " | "))
+        }
+        let priorHints = rememberedHints.filter { hint in !visibleLines.contains { $0.caseInsensitiveCompare(hint) == .orderedSame } }
+        if !priorHints.isEmpty {
+            parts.append("Earlier screen hints: " + priorHints.joined(separator: " | "))
+        }
+        return parts.joined(separator: "\n")
     }
 
     func probe(_ key: String, pid: pid_t?, title: String?) -> PracticePlan? {
@@ -37,6 +74,7 @@ final class PracticeRuntime {
     private var trials = 0
     private var remainingMs = 10 * Rhythm.maxDurationMs
     private(set) var rejection: String?
+    private(set) var lastExecutedPlan: PracticePlan?
 
     func summary(for pid: pid_t?, title: String?) -> String {
         guard pid == owner, self.title == title else { return "" }
@@ -50,11 +88,11 @@ final class PracticeRuntime {
         return !["AXTextField","AXTextArea","AXSearchField","AXComboBox"].contains(role ?? "")
     }
 
-    func run(_ proposed: PracticePlan, adapt: Bool, app: NSRunningApplication, goal: String,
+    func run(_ proposed: PracticePlan, adapt: Bool, app: NSRunningApplication, requests: [String],
              capture: ScreenCaptureManager, executor: DesktopExecutor, expected: AccessibilitySnapshot, graph: AXSnapshotter,
              stale: @escaping @Sendable () -> Bool, status: @escaping (String) -> Void) async throws -> String? {
         rejection = "Timed input requires an explicit request to play or practice."
-        guard PracticePlan.permitted(by: goal) else { return nil }
+        guard PracticePlan.permitted(in: requests) else { return nil }
         rejection = "The active window changed, is a dialog or has text focus. Recheck the screen before continuing."
         let first = await Task.detached { graph.captureSnapshot(for: app, raw: true) }.value
         guard !stale(), app.isActive, Self.safe(first), let window = first.root,
@@ -69,20 +107,27 @@ final class PracticeRuntime {
             control = ContinuousControl()
         }
         let plan = adapt ? history.next(for: proposed) : proposed
-        let gameplay = ContinuousControl.enabled(goal)
+        let gameplay = ContinuousControl.enabled(in: requests)
         if gameplay && !control.permits(plan) {
             rejection = control.advice
             return nil
         }
         rejection = "Trial time budget exhausted. Report progress and stop."
-        guard (gameplay || trials < 10), plan.rhythm.durationMs <= remainingMs else { return nil }
+        guard (gameplay || trials < 10), remainingMs >= 500 else { return nil }
         rejection = "Stop cue already visible. Inspect the result."
         let start = plan.evaluate(window.visibleText(in: bounds))
         guard !start.stop else { return nil }
-        remainingMs -= plan.rhythm.durationMs
         rejection = nil
+        lastExecutedPlan = plan
         trials += 1
         let trial = trials
+        let trialStarted = ContinuousClock.now
+        let budgetForTrial = remainingMs
+        defer {
+            let elapsed = trialStarted.duration(to: .now)
+            let elapsedMs = max(500, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+            remainingMs = max(0, remainingMs - elapsedMs)
+        }
         var peak: Double?
         let origin = window.webOrigin
         let initialButtons = Set(window.visibleText(in: bounds, buttonsOnly: true))
@@ -135,6 +180,7 @@ final class PracticeRuntime {
         try await plan.rhythm.play(shouldStop: {
             guard !unsafe, lastCheck.duration(to: .now) < .seconds(2), !stale(), app.isActive,
                   !AXSnapshotter.isSecureInputActive() else { throw InputExecutionError.interruptedByUser }
+            if trialStarted.duration(to: .now) >= .milliseconds(budgetForTrial) { return true }
             return stopReason != nil
         }, send: { key, down in
             if down { try executor.holdKey(key, owner: app.processIdentifier, isCancelled: stale) }

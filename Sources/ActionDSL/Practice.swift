@@ -14,6 +14,24 @@ public struct PracticePlan: Equatable, Sendable {
         return request.range(of: allow, options: options) != nil && request.range(of: deny, options: options) == nil
     }
 
+    /// Evaluates timed-input permission across ordered user/steering messages (oldest -> newest).
+    /// Most recent explicit intent wins: a critique like "Du bist nicht weitergekommen." in an
+    /// earlier turn must not permanently poison a follow-up like "Nochmal probieren.", while an
+    /// explicit prohibition ("stop", "hör auf", "nicht spielen", "don't play") still blocks immediately.
+    public static func permitted(in messages: [String]) -> Bool {
+        let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
+        let allow = #"\b(play(ing)?|beat(ing)?|practic(e|ing)|practis(e|ing)|train(ing)?|rhythm|timed (keys|input)|spiel(e|en)?|schaff(e)?|üb(e|en)?|trainier(e|en)?|tastenfolge|rhythmus)\b"#
+        let deny = #"\b(don't|don’t|never|not|without|stop|explain|beschreib\w*|stopp\w*|nicht|kein\w*|erklär\w*|ohne)\b"#
+        let hardStop = #"\b(stop|stopp\w*|hör\w*\s+auf|abbrech\w*|cancel|explain|beschreib\w*|erklär\w*|don't\s+play|don’t\s+play|nicht\s+(?:mehr\s+)?spiel\w*|spiel\w*\s+nicht)\b"#
+        for message in messages.reversed() {
+            if message.range(of: hardStop, options: options) != nil { return false }
+            let hasAllow = message.range(of: allow, options: options) != nil
+            let hasDeny = message.range(of: deny, options: options) != nil
+            if hasAllow { return !hasDeny }
+        }
+        return false
+    }
+
     public init?(_ raw: String) {
         let parts = raw.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         guard let rhythm = Rhythm(parts[0]), parts.count <= 3 else { return nil }
@@ -119,6 +137,16 @@ public struct PracticeHistory: Sendable {
         if let best = trials.filter({ $0.plan.score == last.plan.score && $0.peak != nil })
             .max(by: { ($0.peak ?? 0) < ($1.peak ?? 0) }) {
             lines.append("Highest observed \(last.plan.score ?? ""): \(best.peak ?? 0) using \(best.plan.rhythm.specification)")
+        }
+        let recent = trials.suffix(3)
+        let lastKeys = last.plan.rhythm.phases.map(\.keys)
+        if recent.count == 3, recent.allSatisfy({ $0.plan.rhythm.phases.map(\.keys) == lastKeys }) {
+            let seq = lastKeys.map { $0.isEmpty ? "-" : $0.joined(separator: "+") }.joined(separator: " → ")
+            let peaks = recent.compactMap(\.peak)
+            let flat = peaks.count < 2 || (peaks.last ?? 0) <= (peaks.first ?? 0) * 1.15
+            if flat {
+                lines.append("Same key sequence (\(seq)) stalled across 3 trials. Re-read the visible instructions/coaching hints and change phase order, overlapping chords (e.g. a+b), or per-phase duration ratios instead of scaling all keys equally.")
+            }
         }
         return "Local trials. Compare the next screenshot with these outcomes. Change the sequence if timing alone fails.\n" + lines.joined(separator: "\n")
     }

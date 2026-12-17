@@ -45,18 +45,38 @@ public struct ResearchScope {
         }
     }
 
-    public mutating func authorize(_ query: String, requests: [String]) -> Bool {
-        approvedQuery(query, requests: requests) != nil
+    public mutating func authorize(_ query: String, requests: [String], memoryFacts: [String] = []) -> Bool {
+        approvedQuery(query, requests: requests, memoryFacts: memoryFacts) != nil
     }
 
-    public mutating func approvedQuery(_ query: String, requests: [String]) -> String? {
+    private static let piiMemoryLine = #"(?i)(@|\b(hrb|mandant\w*|gesellschafter\w*|location|wohnort|adresse|address|home|password|passwort|token|secret|api[ -]?key|linear|ticket\w*|client\w*|customer\w*|iban|konto\w*)\b|pr\s*#|\b\d{5}\b)"#
+
+    private static func allowedMemoryWords(from memoryFacts: [String]) -> Set<String> {
+        var result = Set<String>()
+        for line in memoryFacts {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.range(of: piiMemoryLine, options: .regularExpression) == nil else { continue }
+            for token in trimmed.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+                let lower = token.lowercased()
+                if lower.count >= 2 { result.insert(lower) }
+            }
+        }
+        return result
+    }
+
+    public mutating func approvedQuery(_ query: String, requests: [String], memoryFacts: [String] = []) -> String? {
         restricted = true
         guard queries.count < 3, (2...400).contains(query.count),
               !query.contains(where: \.isNewline), !query.contains("@") else { return nil }
         let blocked = #"\b(nicht|kein\w*|ohne|offline|lokal\w*|no|never|not|without|don't|don’t|private?|confidential|vertraulich\w*|passwort|password|token|api[ -]?key)\b"#
         let intent = #"\b(recherchier\w*|recherche|websuche|internetsuche|googl(e|en)|online|im (web|internet|netz)|web search|research|search the (web|internet)|on the web|look up)\b"#
+        let possessive = #"\b(mein\w*|my)\b"#
         let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
         guard !requests.contains(where: { $0.range(of: blocked, options: options) != nil }) else { return nil }
+        func words(_ text: String) -> [String] {
+            text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        }
         for request in requests.reversed() {
             if query.contains("://") {
                 let links = query.split(whereSeparator: \.isWhitespace).filter { $0.contains("://") }
@@ -73,12 +93,23 @@ public struct ResearchScope {
                 request.range(of: #"\b(slack|mail|e-mail|finder|datei\w*|nachricht\w*|dokument\w*|clipboard|internal|intern\w*|inbox|meine\w*|our|my)\b"#, options: options) == nil
             guard explicit || comparison else { continue }
             if request.contains(query) { return accept(query) }
+            if explicit {
+                let requestWords = Set(words(request).map { $0.lowercased() }.filter { $0.count >= 2 })
+                let usesPossessive = request.range(of: possessive, options: options) != nil
+                let memoryWords = usesPossessive ? Self.allowedMemoryWords(from: memoryFacts) : []
+                let grounded = requestWords.union(memoryWords)
+                let queryTokens = words(query).map { $0.lowercased() }.filter { $0.count >= 2 }
+                if !queryTokens.isEmpty,
+                   queryTokens.allSatisfy({ token in
+                       grounded.contains(token) || (token.count >= 4 && grounded.contains(where: { $0.contains(token) || (token.contains($0) && $0.count >= 4) }))
+                   })
+                {
+                    return accept(query)
+                }
+            }
             guard comparison else { continue }
             // A rewritten product query may add a region, date or private
             // context. Only transmit the longest shared span of USER words.
-            func words(_ text: String) -> [String] {
-                text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-            }
             let source = words(request)
             let proposed = words(query.lowercased())
             var best = [String]()

@@ -35,7 +35,11 @@ public struct ActionFeedback {
         if pending.count > 6 { pending.removeFirst() }
     }
 
-    public mutating func observe(window: String, controls: String, revision: UInt64) -> String {
+    private static func containsTimedTrial(_ actions: [String]) -> Bool {
+        actions.contains { $0.hasPrefix("rhythm ") || $0.hasPrefix("practice ") }
+    }
+
+    public mutating func observe(window: String, controls: String, revision: UInt64, gameplay: Bool = false) -> String {
         let names = controls.split(separator: "\n").compactMap { line -> String? in
             guard let start = line.firstIndex(of: "\""), let end = line.lastIndex(of: "\""), start < end else { return nil }
             let name = String(line[line.index(after: start)..<end])
@@ -69,8 +73,16 @@ public struct ActionFeedback {
         guard let before, !pending.isEmpty else { return "" }
         let repeatedExactBurst = !previousActions.isEmpty && pending == previousActions
         let repeatedTypedText = !typedNow.isEmpty && typedNow.contains(where: { recentTextSet.contains($0) })
-        let repeats = transitions.filter { $0.from == before && $0.to == current && $0.actions == pending }.count
-        let reversed = current != before && transitions.last.map { $0.from == current && $0.to == before } == true
+        // In gameplay, alternating Play -> EndScreen (via rhythm/practice) -> Play (via restart)
+        // is the normal trial/retry cycle, not a stuck UI toggle loop. Only a restart immediately
+        // after a timed trial suppresses `repeats` (so retrying `press r` after a *new* run is fine,
+        // while repeating the exact same failed trial or a no-op restart is still caught).
+        let restartingAfterTrial = gameplay && current != before && !Self.containsTimedTrial(pending) &&
+            transitions.last.map { Self.containsTimedTrial($0.actions) } == true
+        let isGameplayTrialCycle = gameplay && (Self.containsTimedTrial(pending) || restartingAfterTrial)
+        let repeats = restartingAfterTrial ? 0 : transitions.filter { $0.from == before && $0.to == current && $0.actions == pending }.count
+        let reversed = !isGameplayTrialCycle && current != before &&
+            transitions.last.map { $0.from == current && $0.to == before } == true
         transitions.append((before, current, pending))
         if transitions.count > 10 { transitions.removeFirst() }
         var lines = ["Last input: " + pending.joined(separator: ", ")]

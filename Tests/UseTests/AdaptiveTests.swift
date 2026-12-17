@@ -95,6 +95,26 @@ final class AdaptiveTests: XCTestCase {
         config.automaticRouting = false
         XCTAssertEqual(route(3).model,config.model)
         XCTAssertEqual(route(3).effort,.none)
+        config.automaticRouting = true
+        let gameRoute = TurnRoute(config, turn: 4, failures: 0, loop: false, goal: "Spiele Spiel", dialog: false, gameplay: true)
+        XCTAssertEqual(gameRoute.effort, .medium)
+        XCTAssertEqual(gameRoute.reason, "gameplay")
+    }
+
+    func testSwitchModelPreservesHistoryAndForcesFullFrame() throws {
+        let base = EngineConfiguration(provider: .openRouter, apiKey: "test", model: "thinkingmachines/inkling-2-small:nitro")
+        let engine = CerebrasEngine(configuration: base)
+        engine.resetSession(pictureSize: CGSize(width: 1080, height: 700), cursorSpeed: .balanced, memoryPreamble: "")
+        engine.appendUserSteeringText("Hold Q then add O")
+        XCTAssertEqual(engine.messageCount, 2)
+
+        var recovery = base
+        recovery.model = "anthropic/claude-haiku-5.5"
+        engine.switchModel(to: recovery)
+        XCTAssertEqual(engine.configuration.model, "anthropic/claude-haiku-5.5")
+        XCTAssertEqual(engine.messageCount, 2)
+        let transcript = engine.transcriptForTesting()
+        XCTAssertTrue(String(describing: transcript).contains("Hold Q then add O"))
     }
 
     func testLocalIntentAndSpeculation() throws {

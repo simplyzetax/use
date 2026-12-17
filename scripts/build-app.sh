@@ -89,7 +89,12 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_DIR/Use" "$APP_DIR/Contents/MacOS/Use"
 cp "$BIN_DIR/use-cli" "$APP_DIR/Contents/MacOS/use-cli"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+BUILD_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if ! git -C "$ROOT" diff --quiet 2>/dev/null || ! git -C "$ROOT" diff --cached --quiet 2>/dev/null; then
+    BUILD_COMMIT="${BUILD_COMMIT}-dirty"
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -112,6 +117,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>UseBuildCommit</key>
+    <string>${BUILD_COMMIT}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
