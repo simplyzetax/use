@@ -145,6 +145,22 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(scope.authorize("https://example.org", requests: ["Lies https://example.org"]))
         XCTAssertTrue(scope.authorize("Swift", requests: ["Search the web for Swift"]))
         XCTAssertFalse(scope.authorize("Paris", requests: ["Look up Paris"]))
+
+        // Explicit possessive research may ground product/device names from non-PII memory facts,
+        // while client/location/PII memory lines remain strictly blocked.
+        let memory = [
+            "- User owns a Dyson V11 (model SV17) vacuum cleaner — relevant for future filter/accessory searches.",
+            "- Notara GmbH is one of the user's Mandanten (clients): HRB 23226, Amtsgericht Münster.",
+            "- User's home location is 53474 Bad Neuenahr-Ahrweiler.",
+        ]
+        var memScope = ResearchScope()
+        let filterReq = ["Recherchiere die 3 aktuell günstigsten kompatiblen Ersatzfilter für meinen Staubsauger und speichere die Datei."]
+        XCTAssertEqual(memScope.approvedQuery("Dyson V11 SV17 Ersatzfilter", requests: filterReq, memoryFacts: memory), "Dyson V11 SV17 Ersatzfilter")
+        XCTAssertNil(memScope.approvedQuery("Notara GmbH Ersatzfilter", requests: filterReq, memoryFacts: memory))
+        XCTAssertNil(memScope.approvedQuery("53474 Bad Neuenahr", requests: filterReq, memoryFacts: memory))
+        // Without possessive phrasing, memory words are not added
+        var noPossScope = ResearchScope()
+        XCTAssertNil(noPossScope.approvedQuery("Dyson V11 SV17 Ersatzfilter", requests: ["Recherchiere günstige Ersatzfilter"], memoryFacts: memory))
     }
 
     func testWebPoliciesAndLinkExtraction() throws {

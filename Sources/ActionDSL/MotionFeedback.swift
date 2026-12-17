@@ -98,6 +98,12 @@ public struct ContinuousControl: Sendable {
         PracticePlan.permitted(by: goal) &&
         goal.range(of: #"\b(game|games|spiel(?:e|en)?|videospiel|zocken|gameplay)\b"#,options:[.regularExpression,.caseInsensitive]) != nil
     }
+
+    public static func enabled(in messages: [String]) -> Bool {
+        guard PracticePlan.permitted(in: messages) else { return false }
+        let gameWord = #"\b(game|games|spiel(?:e|en)?|videospiel|zocken|gameplay)\b"#
+        return messages.contains { $0.range(of: gameWord, options: [.regularExpression, .caseInsensitive]) != nil }
+    }
     public func probe(_ key: String) -> PracticePlan? {
         let repeated = [key] == lastKeys
         guard !repeated || stationary < 2 else { return nil }

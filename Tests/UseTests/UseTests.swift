@@ -451,6 +451,93 @@ final class UseTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: exported.appendingPathComponent("all-threads-report.md").path))
     }
 
+    func testSessionTraceTwoTierRetentionAndRouteMetadata() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("use-traces-tier-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+
+        // Create 4 deterministically ordered session folders (older -> newer)
+        var dirs: [URL] = []
+        for idx in 1...4 {
+            let dir = root.appendingPathComponent(String(format: "2026-12-%02d_12-00-00_session-%d_id%d", idx, idx, idx), isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let trace = RecordedSessionTrace(
+                sessionID: "s-\(idx)",
+                startedAtISO: "2026-12-0\(idx)T12:00:00Z",
+                endedAtISO: "2026-12-0\(idx)T12:01:00Z",
+                goal: "Session \(idx)",
+                provider: "openrouter",
+                model: "thinkingmachines/inkling-2-small:nitro",
+                endpointHost: "openrouter.ai",
+                openRouterRouting: "auto_latency",
+                speedTier: "balanced",
+                osVersion: "macOS",
+                appVersion: "0.1.0",
+                appBuild: "abc1234",
+                turns: [
+                    RecordedTurnTrace(
+                        turnIndex: 1,
+                        startedAtISO: "2026-12-0\(idx)T12:00:01Z",
+                        appName: "Search",
+                        bundleID: "com.officecommun.search",
+                        windowTitle: nil,
+                        pictureWidth: 1080,
+                        pictureHeight: 700,
+                        cursorPictureX: 10,
+                        cursorPictureY: 20,
+                        screenshotFilename: "turn-01.jpg",
+                        observationText: "obs",
+                        rawAssistantContent: "press r",
+                        rawAssistantReasoning: "",
+                        actions: [],
+                        interruptedByUser: false,
+                        nackNote: nil,
+                        errorMessage: nil,
+                        telemetry: RecordedTurnTelemetry(
+                            captureMs: 10, encodeMs: 5, jpegKilobytes: 100, ttftMs: 200, decodeMs: 50,
+                            executionMs: 20, tokensPerSecond: 1000, promptTokens: 5000, cachedTokens: 4000,
+                            cacheHitPercent: 80, outputTokens: 50, totalMs: 300, reasoningEffort: "medium",
+                            model: "thinkingmachines/inkling-2-small:nitro", route: "gameplay",
+                            requestBytes: 12345, billedUSD: 0.00123, imageMode: "comparison", upstream: "Cerebras"
+                        )
+                    ),
+                ],
+                finalStatus: "done"
+            )
+            let json = try JSONEncoder().encode(trace)
+            try json.write(to: dir.appendingPathComponent("trace.json"))
+            let md = SessionTraceRecorder.renderMarkdownReport(for: trace, bundleDir: dir)
+            try md.write(to: dir.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
+            try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: dir.appendingPathComponent("turn-01.jpg"))
+            dirs.append(dir)
+        }
+
+        // Verify report.md now renders App Version/Build and per-turn Route/Upstream/Cost!
+        let report4 = try String(contentsOf: dirs[3].appendingPathComponent("report.md"), encoding: .utf8)
+        XCTAssertTrue(report4.contains("`0.1.0` (`abc1234`)"))
+        XCTAssertTrue(report4.contains("**Route:** `thinkingmachines/inkling-2-small:nitro` · `Cerebras` · `gameplay`"))
+        XCTAssertTrue(report4.contains("$0.00123"))
+
+        // Trigger pruning via finishSession (note: startSession would create a 5th folder, so test via finishSession on a fresh recorder with maxStored=4, maxShots=2)
+        let pruner = SessionTraceRecorder(rootURL: root, maxStoredSessions: 4, maxScreenshotSessions: 2)
+        _ = pruner.startSession(sessionID: "s-5", goal: "Session 5", provider: "openrouter", model: "m", endpointHost: "h", openRouterRouting: "auto_latency", speedTier: "balanced")
+        _ = pruner.saveTurnScreenshot(turnIndex: 1, jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]))
+        pruner.finishSession(status: "done", responseText: "ok", errorMessage: nil)
+        pruner.flush()
+
+        // Wait briefly for the newly created folder to be checked: 5 total -> oldest (dirs[0]) deleted completely!
+        XCTAssertFalse(fm.fileExists(atPath: dirs[0].path))
+        // dirs[1] & dirs[2] are older than maxScreenshotSessions=2 -> trace.json & report.md KEPT, .jpg REMOVED!
+        for keptWithoutShots in [dirs[1], dirs[2]] {
+            XCTAssertTrue(fm.fileExists(atPath: keptWithoutShots.appendingPathComponent("trace.json").path))
+            XCTAssertTrue(fm.fileExists(atPath: keptWithoutShots.appendingPathComponent("report.md").path))
+            XCTAssertFalse(fm.fileExists(atPath: keptWithoutShots.appendingPathComponent("turn-01.jpg").path))
+        }
+        // dirs[3] is #2 most recent (within maxScreenshotSessions=2) -> screenshot KEPT!
+        XCTAssertTrue(fm.fileExists(atPath: dirs[3].appendingPathComponent("turn-01.jpg").path))
+    }
+
     func testOptimisticStreamingDoneInkCursorPrefetchAndOpenURLInApp() {
         let parser = StreamingCommandParser()
 
@@ -528,5 +615,65 @@ final class UseTests: XCTestCase {
         let orJson = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(orReq.httpBody)) as? [String: Any])
         XCTAssertNotNil(orJson["tools"])
         XCTAssertEqual((orJson["reasoning"] as? [String:String])?["effort"], "minimal")
+    }
+
+    func testModularSystemPromptKeepsDefaultCompactAndClipsMemoryOnLineBoundaries() throws {
+        let normalCaps = PromptCapabilities.detect(goal: "Erstelle die Entra App im Browser", gameplay: false, hasActiveDrawings: false, displayCount: 1)
+        XCTAssertFalse(normalCaps.includeGameplay)
+        XCTAssertFalse(normalCaps.includeDrawings)
+        XCTAssertFalse(normalCaps.includeMultiMonitor)
+        XCTAssertTrue(normalCaps.includeResearch)
+
+        let normalPrompt = SystemPromptBuilder.build(
+            pictureSize: CGSize(width: 1080, height: 700),
+            cursorSpeed: .balanced,
+            memoryPreamble: "",
+            customInstructions: "",
+            usesNativeDesktopTool: true,
+            capabilities: normalCaps
+        )
+        XCTAssertLessThan(normalPrompt.count, 7500)
+        XCTAssertFalse(normalPrompt.contains("GAMEPLAY & TIMING RULES"))
+        XCTAssertFalse(normalPrompt.contains("DRAWING RULES"))
+        XCTAssertFalse(normalPrompt.contains("MULTI-MONITOR"))
+        XCTAssertTrue(normalPrompt.contains("research_then"))
+
+        let gameCaps = PromptCapabilities.detect(goal: "Spiele Slopqwop bis 100m", gameplay: true, hasActiveDrawings: false, displayCount: 2)
+        XCTAssertTrue(gameCaps.includeGameplay)
+        XCTAssertTrue(gameCaps.includeMultiMonitor)
+        let gamePrompt = SystemPromptBuilder.build(
+            pictureSize: CGSize(width: 1080, height: 700),
+            cursorSpeed: .balanced,
+            memoryPreamble: "",
+            customInstructions: "",
+            usesNativeDesktopTool: true,
+            capabilities: gameCaps
+        )
+        XCTAssertTrue(gamePrompt.contains("GAMEPLAY & TIMING RULES"))
+        XCTAssertTrue(gamePrompt.contains("MULTI-MONITOR"))
+        XCTAssertTrue(gamePrompt.contains("practice CYCLES"))
+
+        let drawCaps = PromptCapabilities.detect(goal: "Zeichne einen grünen Kreis um den Button", gameplay: false, hasActiveDrawings: false, displayCount: 1)
+        XCTAssertTrue(drawCaps.includeDrawings)
+        let drawPrompt = SystemPromptBuilder.build(
+            pictureSize: CGSize(width: 1080, height: 700),
+            cursorSpeed: .balanced,
+            memoryPreamble: "",
+            customInstructions: "",
+            usesNativeDesktopTool: true,
+            capabilities: drawCaps
+        )
+        XCTAssertTrue(drawPrompt.contains("DRAWING RULES"))
+        XCTAssertTrue(drawPrompt.contains("edit_drawing"))
+
+        // Verify memory preamble clips cleanly on line boundaries (never mid-word)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("use-clip-\(UUID().uuidString).sqlite3")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = try SQLiteMemoryStore(databaseURL: tmp)
+        let lines = (1...30).map { "- Preference item number \($0) with a complete sentence that should never be cut mid-word." }
+        _ = store.execute(.write(path: "preferences.md", content: lines.joined(separator: "\n")))
+        let preamble = store.buildMemoryPreamble()
+        let lastLine = preamble.split(separator: "\n").last.map(String.init) ?? ""
+        XCTAssertTrue(lastLine.hasSuffix("mid-word."), "Expected clean line boundary, got: \(lastLine)")
     }
 }

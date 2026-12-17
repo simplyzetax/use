@@ -359,10 +359,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     /// Compare to a pre-action sample. An idle SCStream may stop emitting
     /// frames entirely, so quiet time is measured independently of sample count.
+    /// When `minSampleTime` is set (e.g. when a click finished after pointer hover),
+    /// frames captured before `minSampleTime` are ignored so pre-click hover motion
+    /// cannot satisfy post-click change detection.
     @discardableResult
-    public func waitForUISettle(since before: Baseline, maxWaitMs: Int, firstChange: Bool = false) async throws -> Bool {
+    public func waitForUISettle(
+        since before: Baseline,
+        maxWaitMs: Int,
+        firstChange: Bool = false,
+        minSampleTime: Double = 0
+    ) async throws -> Bool {
         let end = ProcessInfo.processInfo.systemUptime + Double(min(5000, max(0, maxWaitMs))) / 1000
-        var sample = before.time
+        var sample = max(before.time, minSampleTime)
         var previous = before.grid
         var changed: Double?
         while ProcessInfo.processInfo.systemUptime < end {

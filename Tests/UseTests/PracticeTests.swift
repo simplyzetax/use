@@ -59,6 +59,51 @@ final class PracticeTests: XCTestCase {
         XCTAssertFalse(PracticePlan.changedScene(from: ["A","B","C","D"], to: ["A","B","C","E"]))
     }
 
+    func testGameplayTrialRestartCyclesAreNotFlaggedAsLoops() throws {
+        var feedback = ActionFeedback()
+        let play = "#1 Button \"Restart\" @(950,305)\n#2 Button \"Pause\" @(980,305)"
+        let over = "#3 Button \"TRY AGAIN R\" @(593,463)\n#4 Button \"MENU\" @(658,543)"
+        let modal = "#5 Button \"Close\" @(674,352)"
+
+        XCTAssertTrue(feedback.observe(window: "game", controls: play, revision: 1, gameplay: true).isEmpty)
+
+        // Trial 1 -> Game Over -> Restart -> Play
+        feedback.record(.rhythm(try XCTUnwrap(PracticePlan("10 q:120 w:120 | score M")), adapt: true))
+        XCTAssertFalse(feedback.observe(window: "game", controls: over, revision: 1, gameplay: true).contains("Possible loop"))
+        feedback.record(.press(keys: ["r"]))
+        XCTAssertFalse(feedback.observe(window: "game", controls: play, revision: 1, gameplay: true).contains("Possible loop"))
+
+        // Trial 2 (different timing) -> Game Over -> Restart again -> Play (still NOT a loop!)
+        feedback.record(.rhythm(try XCTUnwrap(PracticePlan("10 q:102 w:102 | score M")), adapt: true))
+        XCTAssertFalse(feedback.observe(window: "game", controls: over, revision: 1, gameplay: true).contains("Possible loop"))
+        feedback.record(.press(keys: ["r"]))
+        XCTAssertFalse(feedback.observe(window: "game", controls: play, revision: 1, gameplay: true).contains("Possible loop"))
+
+        // Repeating the EXACT same failed trial IS still caught as a loop
+        feedback.record(.rhythm(try XCTUnwrap(PracticePlan("10 q:102 w:102 | score M")), adapt: true))
+        XCTAssertTrue(feedback.observe(window: "game", controls: over, revision: 1, gameplay: true).contains("Possible loop"))
+
+        // Non-trial UI toggle (over -> modal -> over) IS still caught as a loop
+        feedback.record(.press(keys: ["h"]))
+        XCTAssertFalse(feedback.observe(window: "game", controls: modal, revision: 1, gameplay: true).contains("Possible loop"))
+        feedback.record(.press(keys: ["escape"]))
+        XCTAssertTrue(feedback.observe(window: "game", controls: over, revision: 1, gameplay: true).contains("Possible loop"))
+    }
+
+    func testPracticeSummaryNudgesWhenKeySequenceStalls() throws {
+        var history = PracticeHistory()
+        for ms in [120, 150, 180] {
+            let plan = try XCTUnwrap(PracticePlan("10 q:\(ms) w:\(ms) o:\(ms) p:\(ms) | score M"))
+            history.record(plan, peak: 1.1, outcome: "controls replaced")
+        }
+        XCTAssertTrue(history.summary.contains("Same key sequence (q → w → o → p) stalled across 3 trials"))
+
+        // Changing to overlapping chords clears the sequence stall warning
+        let overlap = try XCTUnwrap(PracticePlan("10 q:90 q+o:80 o:70 w:90 w+p:80 p:70 | score M"))
+        history.record(overlap, peak: 12.5, outcome: "controls replaced")
+        XCTAssertFalse(history.summary.contains("Same key sequence"))
+    }
+
     @MainActor
     func testCancelMidPhaseReleasesImmediately() async throws {
         let rhythm = try XCTUnwrap(Rhythm("2 u+i:1400"))
@@ -85,6 +130,26 @@ final class PracticeTests: XCTestCase {
         XCTAssertTrue(PracticePlan.permitted(by: "Übe diese Tastenfolge"))
         XCTAssertFalse(PracticePlan.permitted(by: "Don't play it"))
         XCTAssertFalse(PracticePlan.permitted(by: "Describe this page"))
+        // Multi-turn follow-up after a critique containing "nicht" must stay permitted
+        XCTAssertTrue(PracticePlan.permitted(in: [
+            "Spiel das Spiel Slopqwop bitte bis 100 Meter.",
+            "Du bist nicht weitergekommen.",
+            "Nochmal probieren.",
+        ]))
+        XCTAssertTrue(ContinuousControl.enabled(in: [
+            "Spiel das Spiel Slopqwop bitte bis 100 Meter.",
+            "Du bist nicht weitergekommen.",
+            "Nochmal probieren.",
+        ]))
+        // Explicit stop/prohibition in a later turn still blocks immediately
+        XCTAssertFalse(PracticePlan.permitted(in: [
+            "Spiel das Spiel Slopqwop bitte bis 100 Meter.",
+            "Stopp, spiel nicht weiter.",
+        ]))
+        XCTAssertFalse(PracticePlan.permitted(in: [
+            "Spiel das Spiel Slopqwop bitte bis 100 Meter.",
+            "Hör auf damit.",
+        ]))
         let action = DesktopAction.rhythm(try XCTUnwrap(PracticePlan("1 u:200")), adapt: true)
         for context in [SafetyGuardrails.Context(isSecureInputActive: true), .init(frontmostBundleID: "com.apple.Terminal")] {
             guard case .block = SafetyGuardrails().evaluate(action, context: context).decision else {

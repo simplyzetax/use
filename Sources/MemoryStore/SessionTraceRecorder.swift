@@ -157,6 +157,8 @@ public struct RecordedSessionTrace: Sendable, Codable, Equatable {
     public let openRouterRouting: String
     public let speedTier: String
     public let osVersion: String
+    public var appVersion: String?
+    public var appBuild: String?
     public var memoryPreamble: String
     public var systemPrompt: String
     public var turns: [RecordedTurnTrace]
@@ -176,6 +178,8 @@ public struct RecordedSessionTrace: Sendable, Codable, Equatable {
         openRouterRouting: String,
         speedTier: String,
         osVersion: String,
+        appVersion: String? = nil,
+        appBuild: String? = nil,
         memoryPreamble: String = "",
         systemPrompt: String = "",
         turns: [RecordedTurnTrace] = [],
@@ -194,6 +198,8 @@ public struct RecordedSessionTrace: Sendable, Codable, Equatable {
         self.openRouterRouting = openRouterRouting
         self.speedTier = speedTier
         self.osVersion = osVersion
+        self.appVersion = appVersion
+        self.appBuild = appBuild
         self.memoryPreamble = memoryPreamble
         self.systemPrompt = systemPrompt
         self.turns = turns
@@ -254,8 +260,9 @@ public final class SessionTraceRecorder: @unchecked Sendable {
     private var activeDirURL: URL?
     private var lastCompletedDirURL: URL?
     private let maxStoredSessions: Int
+    private let maxScreenshotSessions: Int
 
-    public init(rootURL: URL? = nil, maxStoredSessions: Int = 30) {
+    public init(rootURL: URL? = nil, maxStoredSessions: Int = 1000, maxScreenshotSessions: Int = 80) {
         if let rootURL {
             self.tracesRootURL = rootURL
         } else {
@@ -264,7 +271,8 @@ public final class SessionTraceRecorder: @unchecked Sendable {
                 .appendingPathComponent("Use", isDirectory: true)
                 .appendingPathComponent("Traces", isDirectory: true)
         }
-        self.maxStoredSessions = maxStoredSessions
+        self.maxStoredSessions = max(1, maxStoredSessions)
+        self.maxScreenshotSessions = min(self.maxStoredSessions, max(0, maxScreenshotSessions))
         try? FileManager.default.createDirectory(at: tracesRootURL, withIntermediateDirectories: true)
     }
 
@@ -283,6 +291,9 @@ public final class SessionTraceRecorder: @unchecked Sendable {
         let dir = tracesRootURL.appendingPathComponent(folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
+        let info = Bundle.main.infoDictionary
+        let appVersion = info?["CFBundleShortVersionString"] as? String
+        let appBuild = (info?["UseBuildCommit"] as? String) ?? (info?["CFBundleVersion"] as? String)
         let trace = RecordedSessionTrace(
             sessionID: sessionID,
             startedAtISO: iso,
@@ -292,7 +303,9 @@ public final class SessionTraceRecorder: @unchecked Sendable {
             endpointHost: endpointHost,
             openRouterRouting: openRouterRouting,
             speedTier: speedTier,
-            osVersion: ProcessInfo.processInfo.operatingSystemVersionString
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            appVersion: appVersion,
+            appBuild: appBuild
         )
 
         lock.withLock {
@@ -484,6 +497,12 @@ public final class SessionTraceRecorder: @unchecked Sendable {
         }
         lines.append("| **Provider / Model** | `\(trace.provider)` / `\(trace.model)` (`\(trace.endpointHost)`) |")
         lines.append("| **Routing / Speed** | `\(trace.openRouterRouting)` / `\(trace.speedTier)` |")
+        if let ver = trace.appVersion, !ver.isEmpty {
+            let buildStr = trace.appBuild.flatMap { $0.isEmpty ? nil : " (`\($0)`)" } ?? ""
+            lines.append("| **App Version** | `\(ver)`\(buildStr) |")
+        } else if let build = trace.appBuild, !build.isEmpty {
+            lines.append("| **App Build** | `\(build)` |")
+        }
         lines.append("| **macOS** | `\(trace.osVersion)` |")
         lines.append("| **Final Status** | `\(trace.finalStatus)` |")
         lines.append("| **Turns** | `\(trace.turns.count)` |")
@@ -545,7 +564,9 @@ public final class SessionTraceRecorder: @unchecked Sendable {
 
             if let t = turn.telemetry {
                 if let model = t.model {
-                    meta.append("Model \(model) · \(t.upstream ?? trace.provider) · \(t.route ?? "") · \(t.imageMode ?? "full") · \(t.requestBytes ?? 0) bytes")
+                    let costStr = t.billedUSD.map { String(format: " · `$%.5f`", $0) } ?? ""
+                    lines.append("**Route:** `\(model)` · `\(t.upstream ?? trace.provider)` · `\(t.route ?? "interactive")` · `\(t.imageMode ?? "full")` · `\(t.requestBytes ?? 0)` bytes\(costStr)")
+                    lines.append("")
                 }
                 lines.append(String(
                     format: "**AVASTiming:** Cap+JPG `%.0fms` (`%.0fKB`) · TTFT `%.0fms` · Decode `%.0f tok/s` (`%d` out) · Cache `%.0f%%` (`%d/%d`) · Exec `%.0fms` · Total `%.0fms` · `effort:%@`",
@@ -626,6 +647,7 @@ public final class SessionTraceRecorder: @unchecked Sendable {
     private func pruneOldSessions() {
         let root = tracesRootURL
         let maxCount = maxStoredSessions
+        let maxShots = maxScreenshotSessions
         ioQueue.async {
             let fm = FileManager.default
             guard let dirs = try? fm.contentsOfDirectory(
@@ -636,6 +658,17 @@ public final class SessionTraceRecorder: @unchecked Sendable {
             let sorted = dirs
                 .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            // Tier 1: Keep JSON telemetry + Markdown reports for up to `maxCount` sessions,
+            // stripping only JPEG screenshots from sessions older than `maxShots` to save disk space.
+            if sorted.count > maxShots {
+                for older in sorted.dropFirst(maxShots).prefix(max(0, maxCount - maxShots)) {
+                    guard let files = try? fm.contentsOfDirectory(at: older, includingPropertiesForKeys: nil) else { continue }
+                    for file in files where file.pathExtension.lowercased() == "jpg" {
+                        try? fm.removeItem(at: file)
+                    }
+                }
+            }
+            // Tier 2: Remove entire session folders beyond `maxCount`.
             if sorted.count > maxCount {
                 for old in sorted.dropFirst(maxCount) {
                     try? fm.removeItem(at: old)
