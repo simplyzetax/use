@@ -53,11 +53,11 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
         for ch in chunk {
             if ch == "\r" { continue }
-            if ch == "\n" {
+            if ch == "\n" || ch == "\r\n" {
                 if let textID = activeTextCommandID {
                     updates.append(StreamingCommandUpdate(
                         commandID: textID,
-                        operation: .ready(.text(accumulatedText))
+                        operation: .ready(.text(Self.unwrapSimpleQuotes(accumulatedText)))
                     ))
                     activeTextCommandID = nil
                     accumulatedText.removeAll(keepingCapacity: true)
@@ -165,11 +165,12 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
     /// Flush any remaining buffered command at end-of-stream.
     public func finish() -> [StreamingCommandUpdate] {
+        defer { lineBuffer.removeAll(keepingCapacity: true) }
         var updates: [StreamingCommandUpdate] = []
         if let textID = activeTextCommandID {
             updates.append(StreamingCommandUpdate(
                 commandID: textID,
-                operation: .ready(.text(accumulatedText))
+                operation: .ready(.text(Self.unwrapSimpleQuotes(accumulatedText)))
             ))
             activeTextCommandID = nil
             accumulatedText.removeAll(keepingCapacity: true)
@@ -310,7 +311,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
         switch verb {
         case "move":
-            return parseMove(rest)
+            return parseMove(rest) ?? .local(.invalid)
         case "click":
             return parseClick(rest, defaultCount: 1)
         case "click_text", "clicktext":
@@ -322,9 +323,9 @@ public final class StreamingCommandParser: @unchecked Sendable {
         case "right_click", "rightclick":
             return parseClick(rest.isEmpty ? "right" : "right \(rest)", defaultCount: 1)
         case "drag":
-            return parseDrag(rest)
+            return parseDrag(rest) ?? .local(.invalid)
         case "scroll":
-            return parseScroll(rest)
+            return parseScroll(rest) ?? .local(.invalid)
         case "press", "key":
             return parsePress(rest)
         case "hold":
@@ -420,18 +421,19 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
     // MARK: - Sub-Parsers
 
+    private func pointerTokens(_ rest: String) -> [String] {
+        rest.replacingOccurrences(of: #",\s+"#, with: ",", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
     private func parseMove(_ rest: String) -> DesktopAction? {
-        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard let coordToken = tokens.first else { return nil }
-        let cleaned = Self.stripPointWrappers(coordToken)
-        let coords = cleaned.split(separator: ",").map(String.init)
-        guard coords.count == 2,
-              let x = Double(coords[0]),
-              let y = Double(coords[1])
-        else { return nil }
-        let isRelative = coords[0].hasPrefix("+") || coords[0].hasPrefix("-") || coords[1].hasPrefix("+") || coords[1].hasPrefix("-")
+        let tokens = pointerTokens(rest)
+        guard let token = tokens.first, tokens.count <= 2, let point = parsePoint(token) else { return nil }
+        let coords = Self.stripPointWrappers(token).split(separator: ",")
+        let relative = coords.contains { $0.hasPrefix("+") || $0.hasPrefix("-") }
         let speed = tokens.count > 1 ? Double(tokens[1]) : nil
-        return .move(x: x, y: y, relative: isRelative, speed: speed)
+        guard tokens.count == 1 || speed?.isFinite == true else { return nil }
+        return .move(x: point.x, y: point.y, relative: relative, speed: speed)
     }
 
     private func parseClickText(_ rest: String, defaultCount: Int) -> DesktopAction? {
@@ -463,7 +465,7 @@ public final class StreamingCommandParser: @unchecked Sendable {
         // Optional trailing `near X,Y` (or `@(X,Y)`)
         if let nearRange = remaining.range(of: " near ", options: [.backwards, .caseInsensitive]) {
             let coordStr = String(remaining[nearRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if let pt = parsePoint(coordStr) {
+            if let pt = parsePoint(coordStr.replacingOccurrences(of: #",\s+"#, with: ",", options: .regularExpression)) {
                 near = pt
                 remaining = String(remaining[..<nearRange.lowerBound]).trimmingCharacters(in: .whitespaces)
             }
@@ -475,57 +477,48 @@ public final class StreamingCommandParser: @unchecked Sendable {
     }
 
     private func parseClick(_ rest: String, defaultCount: Int) -> DesktopAction {
-        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        var button: MouseButton = .left
-        var count = defaultCount
+        var button: MouseButton?
+        var count: Int?
         var point: CGPoint?
-
-        for tok in tokens {
-            let lower = tok.lowercased()
-            if let b = MouseButton(rawValue: lower) {
-                button = b
-            } else if lower == "double" || lower == "2" {
-                count = 2
-            } else if lower == "triple" || lower == "3" {
-                count = 3
-            } else if let pt = parsePoint(tok) {
-                point = pt
+        for token in pointerTokens(rest) {
+            let lower = token.lowercased()
+            if let parsed = MouseButton(rawValue: lower), button == nil {
+                button = parsed
+            } else if ["double", "triple", "2", "3"].contains(lower), count == nil {
+                count = ["double", "2"].contains(lower) ? 2 : 3
+            } else if let parsed = parsePoint(token), point == nil {
+                point = parsed
+            } else {
+                // A missing coordinate is legal. A malformed one must never click the cursor.
+                return .local(.invalid)
             }
         }
-        return .click(button: button, count: count, point: point)
+        return .click(button: button ?? .left, count: count ?? defaultCount, point: point)
     }
 
     private func parseDrag(_ rest: String) -> DesktopAction? {
-        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         var points: [CGPoint] = []
-        var button: MouseButton = .left
+        var button: MouseButton?
         var speed: Double?
-
-        for tok in tokens {
-            if let pt = parsePoint(tok) {
-                points.append(pt)
-            } else if let b = MouseButton(rawValue: tok.lowercased()) {
-                button = b
-            } else if let spd = Double(tok) {
-                speed = spd
-            }
+        for token in pointerTokens(rest) {
+            if let point = parsePoint(token), points.count < 2 { points.append(point) }
+            else if let b = MouseButton(rawValue: token.lowercased()), button == nil { button = b }
+            else if let value = Double(token), value.isFinite, speed == nil { speed = value }
+            else { return nil }
         }
-        if points.count >= 2 {
-            return .drag(from: points[0], to: points[1], button: button, speed: speed)
-        } else if points.count == 1 {
-            return .drag(from: nil, to: points[0], button: button, speed: speed)
-        }
-        return nil
+        guard let end = points.last else { return nil }
+        return .drag(from: points.count == 2 ? points.first : nil, to: end, button: button ?? .left, speed: speed)
     }
 
     private func parseScroll(_ rest: String) -> DesktopAction? {
-        let tokens = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard let first = tokens.first else { return nil }
-        let comps = first.split(separator: ",").map(String.init)
-        guard let dy = Int(comps[0]) else { return nil }
-        let dx = comps.count > 1 ? (Int(comps[1]) ?? 0) : 0
-        let pt = tokens.count > 1 ? parsePoint(tokens[1]) : nil
-        return .scroll(dy: dy, dx: dx, point: pt)
+        let tokens = pointerTokens(rest)
+        guard let first = tokens.first, tokens.count <= 2 else { return nil }
+        let parts = first.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count <= 2, let dy = Int32(parts[0]),
+              let dx = parts.count == 2 ? Int32(parts[1]) : 0 else { return nil }
+        let point = tokens.count == 2 ? parsePoint(tokens[1]) : nil
+        guard tokens.count == 1 || point != nil else { return nil }
+        return .scroll(dy: Int(dy), dx: Int(dx), point: point)
     }
 
     private func parsePress(_ rest: String) -> DesktopAction? {
@@ -1208,10 +1201,10 @@ public final class StreamingCommandParser: @unchecked Sendable {
 
     private func parsePoint(_ token: String) -> CGPoint? {
         let cleaned = Self.stripPointWrappers(token)
-        let parts = cleaned.split(separator: ",")
+        let parts = cleaned.split(separator: ",", omittingEmptySubsequences: false)
         guard parts.count == 2,
               let x = Double(parts[0]),
-              let y = Double(parts[1])
+              let y = Double(parts[1]), abs(x) <= 100_000, abs(y) <= 100_000
         else { return nil }
         return CGPoint(x: x, y: y)
     }

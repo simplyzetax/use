@@ -71,7 +71,7 @@ public struct ActionFeedback {
             return ""
         }
         guard let before, !pending.isEmpty else { return "" }
-        let repeatedExactBurst = !previousActions.isEmpty && pending == previousActions
+        let repeatedExactBurst = current == before && pending == previousActions && !pending.contains("typed text")
         let repeatedTypedText = !typedNow.isEmpty && typedNow.contains(where: { recentTextSet.contains($0) })
         // In gameplay, alternating Play -> EndScreen (via rhythm/practice) -> Play (via restart)
         // is the normal trial/retry cycle, not a stuck UI toggle loop. Only a restart immediately
@@ -87,7 +87,11 @@ public struct ActionFeedback {
         if transitions.count > 10 { transitions.removeFirst() }
         var lines = ["Last input: " + pending.joined(separator: ", ")]
         if current == before {
-            lines.append("Same window and control labels. Check the pixels or value before repeating.")
+            if current.controls.isEmpty {
+                lines.append("Accessibility has no labeled controls to compare. Read the newest image, including headings and values. Missing labels do not imply an unchanged screen.")
+            } else {
+                lines.append("Same window and control labels. Check the pixels or value before repeating.")
+            }
         } else {
             if current.window != before.window { lines.append("Active window changed.") }
             let added = current.controls.subtracting(before.controls).sorted().prefix(5)
@@ -95,11 +99,14 @@ public struct ActionFeedback {
             if !added.isEmpty { lines.append("Appeared: " + added.joined(separator: ", ")) }
             if !gone.isEmpty { lines.append("Disappeared: " + gone.joined(separator: ", ")) }
         }
+        if !gameplay, current.window != before.window, current.controls.isEmpty {
+            lines.append("Check the new window title against the goal now. If the user only asked to open or view this destination and the title matches, finish with done. Report only arrival. Missing controls do not establish that the list is empty or that a change was saved.")
+        }
         if repeatedTypedText {
             lines.append("Possible loop. You already typed that exact text in a recent turn — do NOT type the same text again; verify the slide/field and move to the next step.")
         } else if repeatedExactBurst {
             lines.append("Possible loop. You just repeated the exact same input as the previous turn — do NOT repeat it again; verify the screen and move to the next step or try a different approach.")
-        } else if repeats > 0 || reversed {
+        } else if (repeats > 0 && !pending.contains("typed text")) || reversed {
             lines.append("Possible loop. Verify progress against the user goal. If stalled, inspect or change strategy instead of replaying the same input.")
         }
         return lines.joined(separator: "\n")

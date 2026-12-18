@@ -8,10 +8,7 @@ public struct PracticePlan: Equatable, Sendable {
     public let score: String?
 
     public static func permitted(by request: String) -> Bool {
-        let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
-        let allow = #"\b(play(ing)?|beat(ing)?|practic(e|ing)|practis(e|ing)|train(ing)?|rhythm|timed (keys|input)|spiel(e|en)?|schaff(e)?|üb(e|en)?|trainier(e|en)?|tastenfolge|rhythmus)\b"#
-        let deny = #"\b(don't|don’t|never|not|without|stop|explain|beschreib\w*|stopp\w*|nicht|kein\w*|erklär\w*|ohne)\b"#
-        return request.range(of: allow, options: options) != nil && request.range(of: deny, options: options) == nil
+        permitted(in: [request])
     }
 
     /// Evaluates timed-input permission across ordered user/steering messages (oldest -> newest).
@@ -22,9 +19,10 @@ public struct PracticePlan: Equatable, Sendable {
         let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
         let allow = #"\b(play(ing)?|beat(ing)?|practic(e|ing)|practis(e|ing)|train(ing)?|rhythm|timed (keys|input)|spiel(e|en)?|schaff(e)?|üb(e|en)?|trainier(e|en)?|tastenfolge|rhythmus)\b"#
         let deny = #"\b(don't|don’t|never|not|without|stop|explain|beschreib\w*|stopp\w*|nicht|kein\w*|erklär\w*|ohne)\b"#
-        let hardStop = #"\b(stop|stopp\w*|hör\w*\s+auf|abbrech\w*|cancel|explain|beschreib\w*|erklär\w*|don't\s+play|don’t\s+play|nicht\s+(?:mehr\s+)?spiel\w*|spiel\w*\s+nicht)\b"#
+        let hardStop = #"\b(do not|don[’\x27]t|never|pause|nicht mehr|keine? (?:tasten|eingaben)|no (?:more )?(?:keys|input)|stop|stopp\w*|hör\w*\s+auf|abbrech\w*|cancel|explain|beschreib\w*|erklär\w*|don't\s+play|don’t\s+play|nicht\s+(?:mehr\s+)?spiel\w*|spiel\w*\s+nicht)\b"#
         for message in messages.reversed() {
             if message.range(of: hardStop, options: options) != nil { return false }
+            if message.range(of: #"\b(song|music|video|playlist|musik|lied|podcast|trailer)\b"#, options: options) != nil { return false }
             let hasAllow = message.range(of: allow, options: options) != nil
             let hasDeny = message.range(of: deny, options: options) != nil
             if hasAllow { return !hasDeny }

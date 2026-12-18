@@ -20,7 +20,10 @@ public struct NativeCommandStream: Sendable {
     public mutating func feed(_ fragment: String) -> [String] {
         let start = emitted.count
         for b in fragment.utf8 {
-            if state != .string && state != .escape && [9,10,13,32].contains(b) { continue }
+            // Whitespace inside a quoted key is significant. Never stream a
+            // command that the final JSON lookup would reject.
+            let inString = state == .string || state == .escape || (state == .key && !bytes.isEmpty)
+            if !inString && [9,10,13,32].contains(b) { continue }
             switch state {
             case .start: state = b == 123 ? .key : .invalid
             case .key:

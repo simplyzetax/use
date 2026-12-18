@@ -16,9 +16,31 @@ struct UseCLI {
         }
 
         switch cmd {
+        case "workflows":
+            do { if try await !WorkflowCheck.run(Array(args.dropFirst())) { exit(1) } }
+            catch { print("Workflow check failed: \(error)"); exit(1) }
+
+        case "ocr-check":
+            do { if try await !ModelCheck.checkOCR() { exit(1) } }
+            catch { print("OCR check failed: \(error)"); exit(1) }
+
         case "model-check":
             do { try await ModelCheck.run(Array(args.dropFirst())) }
             catch { fputs("Model check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+
+        case "ax-check", "ax-fixture":
+            let path = args.dropFirst().first ?? "Evals/desktop.json"
+            do {
+                let check = try DesktopCheck(path: path)
+                if cmd == "ax-fixture" { check.serve() }
+                else { try await check.run(path: path) }
+            } catch { print("Desktop check failed: \(error)"); exit(1) }
+
+        case "replay":
+            let root = args.dropFirst().first.map { URL(fileURLWithPath: $0) } ??
+                URL.applicationSupportDirectory.appendingPathComponent("Use/Traces")
+            do { if try !TraceReplay.run(root) { exit(1) } }
+            catch { fputs("Unable to read traces.\n", stderr); exit(1) }
 
         case "benchmark":
             let root = args.dropFirst().first.map { URL(fileURLWithPath: $0) } ??
@@ -91,7 +113,11 @@ struct UseCLI {
         use-cli — Headless verification tool for Use (Skydive-class macOS agent)
 
         Commands:
+          workflows FILE [--model MODEL [--saved-key]]  Scripted or billable multi-turn benchmark
+          ocr-check                   Score Vision OCR on generated screens
           model-check COUNT MODEL...  Compare first clicks on generated screens via OpenRouter (billable, 1–50 cases per model)
+          ax-check [file.json]        Test local commands against a temporary native window
+          replay [trace-folder]       Check streaming consistency offline on local traces
           benchmark [trace-folder]    Summarize local timings by model without network calls
           permissions                 Check Screen Recording, Accessibility, and Secure Input status
           inspect                     Capture & prune frontmost app AXUIElement tree (9-stage pipeline)

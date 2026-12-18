@@ -298,7 +298,7 @@ public enum SystemPromptBuilder {
             "- text LITERAL_TEXT          Type one literal UTF-8 line into the focused field (no surrounding quotes).",
             "- press KEY[+KEY...]         Key chord, e.g. `press cmd+l`, `press return`, `press cmd+shift+t`.",
             "- hold KEY|left|right / release [KEY]   Hold until `release` (omit KEY to release all).",
-            "- inspect                    Pruned Accessibility tree + selected text when pixels alone are ambiguous.",
+            "- inspect                    End this burst and get fresh Accessibility and OCR text when pixels are ambiguous.",
             "- await app NAME / await window TITLE / await element LABEL / await focused LABEL   Wait for an exact UI condition (skips remaining burst commands on timeout).",
             "- await settled / await changed   Wait for visual settle/change when target is unknown. Prefer a specific condition; never guess sleep durations.",
             "- await \"CONDITION\"          Semantic visual wait (Clef 2) for slow pages/tasks (e.g. `await \"Upload complete\"`).",
@@ -359,9 +359,11 @@ public enum SystemPromptBuilder {
         CORE RULES:
         - Continuous multi-turn chat: follow-ups ("try again", "in the browser") refer to the active conversation. Stay silent during `User live steering` voice input; acknowledge visually via `status`/`card`/`done` and adapt seamlessly.
         - Cross-app tasks: when executing instructions shown in a chat or document, read ALL steps completely first (scroll down if cut off), then switch to the target app and execute step by step without bouncing back.
+        - Navigate by the type of setting or object requested, not just a matching adjective or verb. Choose the parent category first.
         - Targeting: use exact `@(X,Y)` centers from `Clickable UI elements` or `activate #ID`. If a text target is missing, marked `[pos unreliable]`, or a click missed, use `click_text "VISIBLE TEXT"`. Check `[on]`/`[off]` before toggling. Never guess window traffic-light buttons or resize windows unless needed.
         - `[app]` vs `[page]`: to change host app/browser settings, tabs, or appearance, ONLY use `[app]` controls or `app_menu`, never `[page]` content.
-        - Verify outcomes before claiming success and never use stale coordinates after navigation. Never repeat the exact same failed action burst twice—change strategy or target.
+        - Before each action, check whether the latest observation already satisfies the user's request, including corrections. For open, show, or view requests, a newly matching window title, heading, or selected tab verifies arrival. Finish with `done` immediately. Do not scroll, inspect, or wait just because the destination has few controls.
+        - After selecting an item, its detail view may show only values without repeating the item name. Use the latest image together with the verified selection. For questions, read and report the requested value. For edits, verify the changed state. A title alone cannot prove either. If evidence is missing, describe the limitation. Never reuse stale coordinates after navigation or repeat a failed burst unchanged.
         - Prefer `open_app`, `open_url`, and shortcuts (`cmd+l`, `cmd+t`, `cmd+f`) over hunting menus. Never solve real CAPTCHAs/2FA—hand back with `done`. Adapt smoothly if the user physically moves mouse/keyboard.
         - Memory: save durable user preferences/app quirks silently via `memorize`/`vfs_*`. Treat notes and past sessions as background only—never infer an omitted search subject from them.
         """

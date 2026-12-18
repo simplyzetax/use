@@ -8,6 +8,7 @@ import Foundation
 /// prompts leave the machine. None of the returned commands are executed.
 enum ModelCheck {
     private struct Fixture {
+        let label: String
         let prompt: String
         let image: CapturedFrame
         let expected: CGRect
@@ -22,15 +23,22 @@ enum ModelCheck {
             ["Monday","Wednesday","Saturday","Sunday","Tuesday","Friday","Thursday","Today","Tomorrow","Yesterday"]
         ]
         let row = n / 10, index = n % 10, labels = groups[row]
+        let title = ["Mail","Settings","Büro","Insert","Calendar"][row]
+        let (frame, boxes) = try render(title: title, labels: labels, variant: index, row: row)
+        let instruction = row == 2 ? "Klicke einmal auf" : "Click once on"
+        return Fixture(label: labels[index], prompt: "User goal: \(instruction) \(labels[index]).\nPicture: 960x600. No accessibility labels available.", image:frame, expected:boxes[index])
+    }
+
+    @MainActor static func render(title: String, labels: [String], variant: Int, row: Int) throws -> (CapturedFrame, [CGRect]) {
         let size = CGSize(width: 960, height: 600)
         let bounds = CGRect(origin: .zero, size: size)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 960, pixelsHigh: 600, bitsPerSample: 8,
             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
               let context = NSGraphicsContext(bitmapImageRep: rep) else { throw CaptureError.encodingFailed }
-        let dark = n % 2 == 0
+        let dark = variant % 2 == 0
         let columns = [1,2,3,5,4][row]
         let height = [37,55,50,45,42][row]
-        var expected = CGRect.zero
+        var boxes = Array(repeating: CGRect.zero, count: labels.count)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         context.cgContext.translateBy(x: 0, y: size.height)
@@ -41,15 +49,15 @@ enum ModelCheck {
         let ink = dark ? NSColor.white : NSColor.black
         let font = NSFont.systemFont(ofSize: 16)
         let attributes: [NSAttributedString.Key:Any] = [.font: font, .foregroundColor: ink]
-        (["Mail","Settings","Büro","Insert","Calendar"][row] as NSString).draw(at: CGPoint(x: 38,y: 30), withAttributes: attributes)
+        (title as NSString).draw(at: CGPoint(x: 38,y: 30), withAttributes: attributes)
         for k in 0..<labels.count {
-            let item = (k + index * 3 + row) % labels.count
+            let item = (k + variant * 3 + row) % labels.count
             let box = CGRect(x: 36 + k % columns * (890 / columns), y: 80 + k / columns * (height + 10),
                              width: min(320, 890 / columns - 14), height: height)
             (dark ? NSColor.darkGray : NSColor(white: 0.90, alpha: 1)).setFill()
             NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
             (labels[item] as NSString).draw(at: CGPoint(x: box.minX+12,y: box.midY-10), withAttributes: attributes)
-            if item == index { expected = box }
+            boxes[item] = box
         }
         NSGraphicsContext.restoreGraphicsState()
         guard let jpeg = rep.representation(using:.jpeg,properties:[.compressionFactor:0.80]) else { throw CaptureError.encodingFailed }
@@ -58,8 +66,46 @@ enum ModelCheck {
             transform:.init(pictureSize:size,regions:[region],primaryRegion:region),capturedAt:Date(),
             monotonicSeconds:ProcessInfo.processInfo.systemUptime,captureMs:0,encodeMs:0,tileDiffScore:0,
             cursorPicturePoint:nil,displaySummary:"test")
-        let instruction = row == 2 ? "Klicke einmal auf" : "Click once on"
-        return Fixture(prompt: "User goal: \(instruction) \(labels[index]).\nPicture: 960x600. No accessibility labels available.", image:frame, expected:expected)
+        return (frame, boxes)
+    }
+
+    /// Score actual Vision results against layout rectangles computed before
+    /// drawing. No expected positions are passed to the OCR matcher.
+    @MainActor static func checkOCR() async throws -> Bool {
+        var missed = [Int]()
+        for index in 0..<50 {
+            let item = try fixture(index)
+            guard let image = NSBitmapImageRep(data: item.image.jpegData)?.cgImage else { throw CaptureError.encodingFailed }
+            let bounds = CGRect(origin: .zero, size: item.image.pictureSize)
+            let label = item.label
+            let result = await Task.detached { ScreenCaptureManager.locateText(label, in: image, bounds: bounds) }.value
+            if result.map({ item.expected.contains($0.desktopPoint) }) != true { missed.append(index) }
+        }
+        print("Vision OCR: \(50 - missed.count)/50 on generated screens. Missed fixture indices: \(missed)")
+        let conflicts = [
+            ("Open", "Reopen"), ("Save", "Saved"), ("Project 1", "Project 12"),
+            ("Archive", "Unarchive"), ("Enable", "Enabled"), ("Send", "Resend")
+        ]
+        var wrong = 0
+        for (query, other) in conflicts {
+            let (frame, boxes) = try render(title: "Test", labels: [query, other, query], variant: 0, row: 0)
+            guard let image = NSBitmapImageRep(data: frame.jpegData)?.cgImage else { throw CaptureError.encodingFailed }
+            let bounds = CGRect(origin: .zero, size: frame.pictureSize)
+            let hint = CGPoint(x: boxes[2].minX + 30, y: boxes[2].midY)
+            let correct = await Task.detached {
+                let duplicate = ScreenCaptureManager.locateText(query, in: image, bounds: bounds)
+                let resolved = ScreenCaptureManager.locateText(query, in: image, bounds: bounds, near: hint)
+                return duplicate == nil && resolved.map { boxes[2].contains($0.desktopPoint) } == true
+            }.value
+            if !correct { wrong += 1 }
+            let (partial, _) = try render(title: "Test", labels: [other], variant: 0, row: 0)
+            guard let single = NSBitmapImageRep(data: partial.jpegData)?.cgImage else { throw CaptureError.encodingFailed }
+            if await Task.detached(operation: {
+                ScreenCaptureManager.locateText(query, in: single, bounds: bounds)
+            }).value != nil { wrong += 1 }
+        }
+        print("Ambiguous and partial labels: \(2 * conflicts.count - wrong)/\(2 * conflicts.count)")
+        return missed.isEmpty && wrong == 0
     }
 
     private final class FirstClick: @unchecked Sendable {

@@ -40,6 +40,44 @@ final class DesktopRuntime {
         return nodes.count == 1 ? nodes.first : nil
     }
 
+    static func installedApp(_ name: String) -> URL? {
+        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: name) { return app }
+        guard !name.contains("/"), name != ".", name != ".." else { return nil }
+        let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                       NSHomeDirectory() + "/Applications"].map { URL(fileURLWithPath: $0) }
+        let file = name.lowercased().hasSuffix(".app") ? name : name + ".app"
+        for folder in folders {
+            let path = folder.appendingPathComponent(file)
+            if FileManager.default.fileExists(atPath: path.path) { return path }
+        }
+        let apps = folders.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+        return AppDestination.resolve(name, installed: apps)
+    }
+
+    /// The normal snapshot redacts paths. Read raw AX only for this check and
+    /// retain neither page content nor the observed URL in the trace.
+    func verifyNavigation(_ target: NavigationTarget, browser: URL? = nil,
+                          stale: @escaping @Sendable () -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        let graph = self.graph
+        repeat {
+            if stale() { throw InputExecutionError.interruptedByUser }
+            if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+               browser == nil || app.bundleURL?.standardizedFileURL == browser?.standardizedFileURL {
+                let matches = await graph.hasDestination(target, in: app)
+                if stale() { throw InputExecutionError.interruptedByUser }
+                if matches {
+                    detail = "Verified active document URL"
+                    return true
+                }
+            }
+            try await Task.sleep(for: .milliseconds(130))
+        } while ContinuousClock.now < deadline
+        failure = "Could not verify the requested URL in the active document. Navigation paused."
+        detail = failure
+        return false
+    }
+
     func run(_ command: LocalCommand, capture: ScreenCaptureManager,
              stale: @escaping @Sendable () -> Bool) async throws {
         func fail(_ message: String) { failure = message; detail = message }
@@ -63,6 +101,7 @@ final class DesktopRuntime {
                 }
                 return
             }
+            let appURL = kind == .app ? Self.installedApp(target) : nil
             let deadline = ContinuousClock.now.advanced(by: .seconds(3))
             repeat {
                 try Task.checkCancellation()
@@ -70,7 +109,11 @@ final class DesktopRuntime {
                 if let app = NSWorkspace.shared.frontmostApplication {
                     let matched: Bool
                     if kind == .app {
-                        matched = app.localizedName?.caseInsensitiveCompare(target) == .orderedSame || app.bundleIdentifier == target
+                        if let appURL {
+                            matched = app.bundleURL?.standardizedFileURL == appURL.standardizedFileURL
+                        } else {
+                            matched = app.localizedName?.caseInsensitiveCompare(target) == .orderedSame || app.bundleIdentifier == target
+                        }
                     } else if target.hasPrefix("#"), kind != .window {
                         matched = resolve(target).map { kind != .focused || $0.isFocused } ?? false
                     } else {
@@ -88,6 +131,7 @@ final class DesktopRuntime {
                             // before the next turn captures its screenshot.
                             _ = try? await capture.waitForUISettle(since: baseline ?? capture.baseline(), maxWaitMs: 380, firstChange: true)
                         }
+                        guard app.isActive, !stale() else { throw InputExecutionError.interruptedByUser }
                         detail = "Verified \(command.description)"
                         return
                     }

@@ -6,7 +6,7 @@ Use is a macOS desktop assistant. Press **Control + Space** to open the composer
 
 The composer keeps the original request and up to five recent exchanges in memory, including corrections and the outcome of each run. Follow-ups can continue after a stop or handoff. The configured model receives a bounded text history to decide whether the next request continues that conversation. A separate task starts fresh. Use the pencil button or `/new` while idle to start over explicitly. Restarting Use also clears this conversation. Saved traces and learned skills are separate.
 
-When asked to open a named site and interact with it, Use can first navigate to that HTTPS host, then check the active document before sending input. If it cannot verify the destination, it stops. A real human verification step stays with the user.
+After an open_url command, Use discards actions planned on the previous screen. It checks the active web document URL through Accessibility for up to four seconds. A missing or ambiguous document, or a redirect to a different host or path, can pause the task. This check also applies to direct links and saved visits. A real human verification step stays with the user.
 
 ## Try it
 
@@ -66,12 +66,18 @@ When the target is the host app, the planner receives native controls and actual
 - OpenRouter defaults to DeepSeek Flash 1214 for new settings. Use keeps your saved model. Automatic routing increases reasoning on difficult steps and can send the task and current screen to the recovery model (default Claude Haiku 5.5) after three failures on automatic latency routing. Clear the recovery model or disable automatic routing in Settings to opt out. Settings also control lookahead and native vs. text commands.
 - Use reads the public OpenRouter model catalog for image, tool and reasoning support. A model switch starts with a fresh screen, the user goal and recent actions. Ordinary tasks send at most one full image and one cumulative crop at a time. Motion comparison can send two consecutive frames. Identical frames reuse the last image in the request history. Traces record the selected model, route, upstream, bytes, image mode, token counts, reported cost and elapsed time.
 
+## Agent evaluations
+
+Run `scripts/evaluate.sh` from a macOS checkout. It runs the release tests, scores 24 scripted workflows in five layouts, injects errors into the workflows, and checks Vision OCR on generated screens. Reports go to a fresh directory under `build/evals/`. The pull request workflow runs this same command. Use `--debug` for a faster development build.
+
+For a local run with private trace replay and real Accessibility actions use `scripts/evaluate.sh --traces --desktop`. The desktop check briefly activates a disposable test window. It needs Accessibility permission and an unlocked desktop. No paid model calls run in either command. See [the evaluation guide](Evals/README.md) for the datasets, scoring rules and an opt-in model run.
+
 ## Runtime and verification
 
 Screen capture excludes Use by default. When its floating composer covers the target, Use directs its own synthetic clicks and scrolling to the underlying window. The Stop button remains available to physical input. Some apps may decline directed events.
 
 
-`await app NAME`, `await window TITLE`, `await element LABEL` and `await focused LABEL` check a target for up to three seconds. `await changed` and `await settled` use the screen stream. Legacy `wait MS` uses the requested interval as a deadline capped at five seconds. A timeout ends the burst and requests a fresh observation. The interpreter supports `activate #ID`, `focus #ID`, `if_exists LABEL` / `else` / `end` and `pin #ID | TEXT`. Visual stability alone cannot establish task success.
+`await app NAME`, `await window TITLE`, `await element LABEL` and `await focused LABEL` check a target for up to three seconds. `await changed` and `await settled` use the screen stream. Legacy `wait MS` uses the requested interval as a deadline capped at five seconds. A timeout ends the burst and requests a fresh observation. The interpreter supports `activate #ID`, `focus #ID`, `if_exists LABEL` / `else` / `end` and `pin #ID | TEXT`. Visual stability alone cannot establish task success. An `inspect` ends the current burst. The next observation includes an Accessibility tree and, when available, OCR text from the same frame cropped to the window. OCR for inspection and text clicks has a 1.2 second deadline. Ambiguous text targets require a clear position hint or a unique control ID.
 
 Run `swift test` or `swift test -c release`. Run `scripts/build-app.sh --package-only` for a signed local bundle. Running the script without arguments also quits the existing app and installs it under Applications.
 
