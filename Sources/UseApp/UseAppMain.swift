@@ -551,15 +551,22 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
 
         settingsWindow?.orderOut(nil)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 660),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 850, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.isReleasedWhenClosed = false
         win.title = "Use Settings"
-        win.contentView = NSHostingView(rootView: view)
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        win.contentView = host
+        win.contentMinSize = NSSize(width: 710, height: 480)
         win.center()
+        win.setFrameAutosaveName("UsePreferences")
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         settingsWindow = win
