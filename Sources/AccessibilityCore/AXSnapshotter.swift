@@ -56,6 +56,19 @@ public struct UIElementNode: Sendable, Equatable {
         return nil
     }
 
+    /// Nested frames belong to their outer document. Multiple sibling
+    /// documents (split views, hidden tabs) cannot identify an active URL.
+    public var uniqueWebDocumentURL: String? {
+        var documents = [UIElementNode]()
+        func collect(_ node: UIElementNode) {
+            guard documents.count < 2 else { return }
+            if node.role == "AXWebArea" { documents.append(node); return }
+            for child in node.children { collect(child) }
+        }
+        collect(self)
+        return documents.count == 1 ? documents[0].url : nil
+    }
+
     public var webOrigin: String? {
         guard let raw = webDocument?.url, let components = URLComponents(string:raw),
               let scheme = components.scheme, let host = components.host else { return nil }
@@ -569,6 +582,18 @@ public final class AXSnapshotter: @unchecked Sendable {
 
     public func captureFrontmostSnapshot() -> AccessibilitySnapshot {
         captureSnapshot(for: NSWorkspace.shared.frontmostApplication)
+    }
+
+    /// Only the raw snapshot preserves path and query. Check the same active
+    /// process again after the asynchronous Accessibility round trip.
+    @MainActor
+    public func hasDestination(_ target: NavigationTarget, in app: NSRunningApplication) async -> Bool {
+        guard app.isActive, app.processIdentifier != getpid() else { return false }
+        let matches = await Task.detached(priority: .userInitiated) {
+            let raw = self.captureSnapshot(for: app, raw: true)
+            return target.matches(raw.root?.uniqueWebDocumentURL)
+        }.value
+        return matches && app.isActive
     }
 
     public func captureSnapshot(for targetApp: NSRunningApplication?, sample: Double? = nil, raw: Bool = false) -> AccessibilitySnapshot {

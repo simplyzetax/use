@@ -330,6 +330,25 @@ public struct CoordinateTransform: Sendable, Equatable {
         case peekThumbnail(displayID: UInt32)
     }
 
+    /// Pointer dispatch cannot use the clamping intended for rendering.
+    /// Only a move or click may select a display thumbnail.
+    public func acceptsPointer(_ action: DesktopAction) -> Bool {
+        func displayed(_ point: CGPoint) -> Bool {
+            regions.contains { $0.pictureRect.contains(point) }
+        }
+        func primary(_ point: CGPoint) -> Bool {
+            primaryRegion.pictureRect.contains(point) &&
+                !regions.contains { !$0.isPrimaryView && $0.pictureRect.contains(point) }
+        }
+        switch action {
+        case .move(let x, let y, false, _): return displayed(CGPoint(x: x, y: y))
+        case .click(_, _, let point?): return displayed(point)
+        case .drag(let start, let end, _, _): return primary(end) && (start.map(primary) ?? true)
+        case .scroll(_, _, let point?), .clickText(_, _, _, let point?): return primary(point)
+        default: return true
+        }
+    }
+
     /// Maps a model coordinate (picture pixels, top-left origin) to global macOS desktop points or a multi-monitor thumbnail peek.
     public func resolve(picturePoint: CGPoint) -> HitResult {
         // Check thumbnails first (non-primary regions)

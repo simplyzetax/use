@@ -1,0 +1,14 @@
+[
+  {"goal":"Klicke auf „Projekte“", "buttons":["Aufgaben","Projekte","Projektarchiv"], "target":1},
+  {"goal":"Click Inbox", "buttons":["Shared Inbox","Drafts","Inbox"], "target":2},
+  {"goal":"Klick auf Abrechnung", "buttons":["Abrechnung","Belege","Abrechnungen"], "target":0},
+  {"goal":"Click Save as…", "buttons":["Save","Save as…","Cancel"], "target":1},
+  {"goal":"Click General", "buttons":["General","Network","Keyboard"], "target":0},
+  {"goal":"Klicke auf Übersicht", "buttons":["Übersichten","Verträge","Übersicht"], "target":2},
+  {"goal":"Click \"Drafts\"", "buttons":["All drafts","Drafts","Sent"], "target":1},
+  {"goal":"Klick auf Zurück", "buttons":["Zurücksetzen","Weiter","Zurück"], "target":2},
+  {"goal":"Click Open", "buttons":["Open","Open Recent","Close"], "target":0},
+  {"goal":"Klicke auf Suche", "buttons":["Suchen","Suche","Suchen und Ersetzen"], "target":1},
+  {"goal":"Click Project 12", "buttons":["Project 1","Project 2","Project 12"], "target":2},
+  {"goal":"Click Next", "buttons":["Next","Back","Finish"], "target":0}
+]

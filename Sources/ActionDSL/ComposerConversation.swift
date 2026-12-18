@@ -33,6 +33,25 @@ public struct ComposerConversation: Sendable {
         if exchanges.count > 12 { exchanges.remove(at:1) }
     }
 
+    /// Reuse a timed-input request only through a chain of short retries.
+    /// A separate task, a stop or a new conversation breaks the chain.
+    public func practiceRequests(current: [String]) -> [String] {
+        func retry(_ request: String) -> Bool {
+            let pattern = #"^\s*(?:bitte\s+|please\s+)?(?:noch\s*mal(?:\s+(?:probieren|versuchen))?|noch einmal|weiter(?:machen)?|mach weiter|versuch(?:e)? es (?:noch\s*mal|erneut)|probier(?:e)? es noch\s*mal|try again|retry|again|keep going|continue)(?:\s+(?:bitte|please))?[.!?\s]*$"#
+            return request.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        guard let prompt = current.first, retry(prompt) else { return current }
+        var result = current
+        for exchange in exchanges.reversed() {
+            let messages = [exchange.user] + exchange.steering
+            result = messages + result
+            if !retry(exchange.user) {
+                return PracticePlan.permitted(in: messages) ? result : current
+            }
+        }
+        return current
+    }
+
     private var transcript: String {
         guard !isEmpty, let data = try? JSONEncoder().encode(exchanges) else { return "[]" }
         return String(decoding:data,as:UTF8.self)
@@ -130,7 +149,7 @@ public struct RequestedSite: Sendable, Equatable {
 }
 
 public enum RunCompletion: String, Sendable {
-    case blocked, stopped, incomplete, done
+    case blocked, stopped, incomplete, unverified, done
     public init(blocked: Bool, awaitingDestination: Bool, stopped: Bool) {
         if blocked { self = .blocked }
         else if stopped { self = .stopped }
@@ -143,7 +162,33 @@ public enum RunCompletion: String, Sendable {
         case .blocked: return "Blocked by Use"
         case .stopped: return "Stopped"
         case .incomplete: return "Destination not verified"
+        case .unverified: return "Action not verified"
         case .done: return "Done"
         }
+    }
+}
+
+/// A model saying "done" (or returning plain prose) doesn't resolve a failed
+/// command. A new successful attempt can, unlike cursor motion or inspection.
+public struct RunEvidence {
+    private var blocked = false
+    private var failed = false
+    public init() {}
+
+    public mutating func record(inputs: [DesktopAction], failure: Bool, refused: Bool, research: Bool) {
+        if refused { blocked = true }
+        if failure || refused { failed = true; return }
+        let attempted = inputs.contains {
+            switch $0 {
+            case .move, .release, .releaseKey: return false
+            default: return true
+            }
+        }
+        if attempted || research { blocked = false; failed = false }
+    }
+
+    public func completion(awaitingDestination: Bool = false, stopped: Bool = false) -> RunCompletion {
+        let outcome = RunCompletion(blocked: blocked, awaitingDestination: awaitingDestination, stopped: stopped)
+        return outcome == .done && failed ? .unverified : outcome
     }
 }

@@ -396,8 +396,10 @@ public final class AgentCoordinator {
                         openApplication(named: name)
                         owner = nil
                     case .visit(let url):
-                        guard let link = LearnedSkill.safeURL(url), NSWorkspace.shared.open(link) else { runtime.failure = "Could not open URL"; break }
-                        owner = nil
+                        guard let link = LearnedSkill.safeURL(url), let target = NavigationTarget(link),
+                              NSWorkspace.shared.open(link) else { runtime.failure = "Could not open URL"; break }
+                        _ = try await runtime.verifyNavigation(target, stale: stale)
+                        owner = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                     case .expect(let condition, let value):
                         guard let kind = LocalCommand.Condition(rawValue: condition) else { runtime.failure = "Invalid skill"; break }
                         try await runtime.run(.waitFor(kind, value), capture: capture, stale: stale)
@@ -486,7 +488,8 @@ public final class AgentCoordinator {
         var lastOSMutationTime: Double = 0
         var progress = RecoveryProgress()
         var lastFailure: String?
-        var blocked = false
+        var evidence = RunEvidence()
+        var inspectNextFrame = false
         var modelStopped = false
         var firstRemoteObservation = true
         var lastMenuPID: pid_t?
@@ -593,16 +596,8 @@ public final class AgentCoordinator {
                 let directOnly = directIntent.map { LocalIntent.standalone($0, goal: initialGoal) } ?? false
                 guard !inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture) else { continue }
 
-                let requestMessages = conversation.userMessages + currentMessages
-                let currentText = currentMessages.joined(separator: "\n")
-                let isRetryFollowUp = currentText.range(
-                    of: #"\b(nochmal|noch\s+einmal|wiederhol\w*|weiter|probier\w*|try\s+again|again|retry|keep\s+going|continue)\b"#,
-                    options: [.regularExpression, .caseInsensitive]
-                ) != nil
-                // Enable continuous gameplay mode when the CURRENT request asks to play a game,
-                // OR is an explicit retry/continuation right after a gameplay turn in the same chat.
-                let gameplay = !directOnly && (ContinuousControl.enabled(in: currentMessages) ||
-                    (isRetryFollowUp && ContinuousControl.enabled(in: requestMessages)))
+                let requestMessages = conversation.practiceRequests(current: currentMessages)
+                let gameplay = !directOnly && ContinuousControl.enabled(in: requestMessages)
                 let compactAX = axSnap.renderInteractiveSummary(transform: frame.transform, maxElements: 72)
                 let effect = feedback.observe(window: "\(axSnap.bundleID ?? "")/\(axSnap.windowTitle ?? "")",
                                               controls: compactAX, revision: revAtCapture, gameplay: gameplay)
@@ -696,7 +691,7 @@ public final class AgentCoordinator {
                 var appNote: String?
                 let candidate = lookahead.consume(axSnap, revision: revAtCapture, appNote: &appNote)
                 if !pendingSteering.isEmpty || pendingNackNote != nil { appNote = nil }
-                let canUseLocal = pendingSteering.isEmpty && pendingNackNote == nil &&
+                let canUseLocal = !inspectNextFrame && pendingSteering.isEmpty && pendingNackNote == nil &&
                     pendingResearch == nil && !researchScope.restricted && !axSnap.isSecureInputActive
                 let direct = canUseLocal ? directIntent : nil
                 let local = canUseLocal ? (direct ?? candidate) : nil
@@ -721,6 +716,20 @@ public final class AgentCoordinator {
                     }
                 }
                 let activeDrawings = overlayController.model.renderActiveDrawingsSummary()
+                if inspectNextFrame {
+                    inspectNextFrame = false
+                    var inspection = axSnap.renderCompact(transform: frame.transform, maxLines: 140)
+                    if !axSnap.isSecureInputActive, let window = axSnap.root?.frame {
+                        let ocr = await frame.inspectionText(in: window)
+                        guard !inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds,
+                                                        startedAtRevision: revAtCapture) else {
+                            inspectNextFrame = true
+                            continue
+                        }
+                        if !ocr.isEmpty { inspection += "\n" + ocr }
+                    }
+                    pendingInspectionText = inspection
+                }
                 let desktopText = buildObservationText(
                     isFirstTurn: firstRemoteObservation || styleChanged,
                     goal: initialGoal,
@@ -845,6 +854,7 @@ public final class AgentCoordinator {
                 var finishedGoalSummary: String?
                 var answeredOnResearchCard = false
                 var ranTrial = false
+                var navigated = false
                 var lastStatusMessage: String?
                 var didExecuteOSAction = false
                 var inputs = [DesktopAction]()
@@ -899,7 +909,7 @@ public final class AgentCoordinator {
                     case .begin(let cmdType):
                         logActionEvent(update.commandID, phase: "begin", desc: cmdType)
                         // Validate the entire text command before any OS keystrokes.
-                        if cmdType == "done", !needsVerification {
+                        if cmdType == "done", !needsVerification, evidence.completion() == .done {
                             streamedDoneCommandIDs.insert(update.commandID)
                             streamedDoneBuffer = ""
                             composerModel.statusText = "Replying…"
@@ -921,7 +931,7 @@ public final class AgentCoordinator {
                         composerModel.drawingCount = overlayController.logicalDrawingGroupCount
 
                     case let .prefetchCursor(picPt):
-                        guard !researchScope.restricted else { continue }
+                        guard !researchScope.restricted, frame.transform.primaryRegion.pictureRect.contains(picPt) else { continue }
                         // Speculative pointer pre-flight while the rest of `move`/`click` is still streaming!
                         if !inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture),
                            case let .desktopPoint(desktopPt, _) = frame.transform.resolve(picturePoint: picPt)
@@ -950,6 +960,11 @@ public final class AgentCoordinator {
                         runtime.detail = nil
                         runtime.verifiedSelector = nil
 
+                        guard frame.transform.acceptsPointer(action) else {
+                            runtime.failure = "Target outside the visible display. Recheck picture coordinates or use an accessible control."
+                            logActionEvent(update.commandID, phase: "nacked", desc: action.shortDescription, detail: runtime.failure)
+                            break
+                        }
                         guard researchScope.permits(action) else {
                             runtime.failure = "Research could not run. Only retry with the user's own search terms or report the limitation with done. Do not open apps or URLs."
                             logActionEvent(update.commandID, phase: "blocked", desc: action.shortDescription, detail: runtime.failure)
@@ -1102,10 +1117,14 @@ public final class AgentCoordinator {
                                 frame: frame,
                                 revAtCapture: revAtCapture
                             )
-                            if case .openURL = action, runtime.failure == nil, let before = runtime.baseline {
-                                // Briefly wait for any browser to open/update its view without requiring browser-specific AX attributes.
-                                _ = try await capture.waitForUISettle(since: before, maxWaitMs: 1400, firstChange: true)
+                            switch action {
+                            case .inspect:
+                                inspectNextFrame = true
+                            case .openURL, .openURLInApp:
+                                // No remaining commands planned on the old page may run.
+                                navigated = true
                                 didExplicitWait = true
+                            default: break
                             }
                             logActionEvent(update.commandID, phase: runtime.failure == nil ? "executed" : "failed", desc: action.shortDescription, detail: runtime.detail)
                             if runtime.failure == nil {
@@ -1184,7 +1203,7 @@ public final class AgentCoordinator {
                         executor.releaseAllHeldInputs()
                     }
 
-                    if ranTrial || pendingResearch != nil ||
+                    if inspectNextFrame || navigated || ranTrial || pendingResearch != nil ||
                         finishedGoalSummary != nil || interruptedMidBurst || runtime.failure != nil {
                         break
                     }
@@ -1284,15 +1303,13 @@ public final class AgentCoordinator {
                     }
                     throw error
                 }
-                if runtime.failure == nil, !branches.balanced, finishedGoalSummary == nil {
+                if runtime.failure == nil, !branches.balanced, !modelStopped {
                     runtime.failure = "Unclosed conditional. Re-inspect."
                 }
-                if turnActionEvents.contains(where: { ["blocked","declined"].contains($0.phase) }) {
-                    blocked = true
-                } else if runtime.failure == nil && (didExecuteOSAction || answeredOnResearchCard || pendingResearch != nil) {
-                    blocked = false
-                    lastFailure = nil
-                }
+                evidence.record(inputs: inputs, failure: runtime.failure != nil && !deferredCompletion,
+                                refused: turnActionEvents.contains { ["blocked", "declined"].contains($0.phase) },
+                                research: answeredOnResearchCard || pendingResearch != nil)
+                if evidence.completion() == .done { lastFailure = nil }
                 if let failure = runtime.failure {
                     lastFailure = failure
                     lookahead.invalidate()
@@ -1440,7 +1457,13 @@ public final class AgentCoordinator {
                     modelStopped = false
                     continue
                 }
-                let terminal = RunCompletion(blocked: blocked, awaitingDestination: false, stopped: modelStopped)
+                let unverified = navigated && runtime.failure != nil
+                let terminal = evidence.completion(awaitingDestination: unverified, stopped: modelStopped)
+                if unverified { finishedGoalSummary = runtime.failure }
+                // Both explicit done and plain responses use the same local outcome.
+                if terminal == .blocked || terminal == .unverified, finishedGoalSummary != nil {
+                    finishedGoalSummary = lastFailure ?? terminal.label
+                }
                 if let summary = finishedGoalSummary {
                     let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displaySummary: String
@@ -1483,14 +1506,15 @@ public final class AgentCoordinator {
                 // show it cleanly in the floating Liquid Glass answer box instead of looping —
                 // UNLESS it leaked raw tool-call markup (e.g. DeepSeek `<｜DSML｜...>` or `<tool_call>`), in which case nudge & retry!
                 if !sawAnyAction {
-                    let plain = streamResult.rawAssistantText
+                    let response = streamResult.rawAssistantText
                         .replacingOccurrences(of: "\u{200B}", with: "")
                         .replacingOccurrences(of: "\u{200C}", with: "")
                         .replacingOccurrences(of: "\u{200D}", with: "")
                         .replacingOccurrences(of: "\u{FEFF}", with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let looksLikeRawToolMarkup = StreamingCommandParser.containsToolMarkup(plain)
-                    if !engine.configuration.usesNativeDesktopTool, !plain.isEmpty, !looksLikeRawToolMarkup {
+                    let looksLikeRawToolMarkup = StreamingCommandParser.containsToolMarkup(response)
+                    let plain = (terminal == .blocked || terminal == .unverified) ? lastFailure ?? terminal.label : response
+                    if !engine.configuration.usesNativeDesktopTool, !response.isEmpty, !looksLikeRawToolMarkup {
                         memoryStore.recordSessionEvent(sessionID: sessionID, role: "assistant", summary: plain)
                         finalizeSessionMemory(
                             sessionID: sessionID,
@@ -1619,24 +1643,34 @@ public final class AgentCoordinator {
                 if case let .desktopPoint(pt, _) = frame.transform.resolve(picturePoint: $0) { return pt }
                 return nil
             }
-            let cap = capture
-            if let match = await Task.detached(priority: .userInitiated, operation: {
-                cap.locateText(query, near: desktopHint)
-            }).value {
+            if desktopHint == nil, (observation.root?.matches(query).count ?? 0) > 1 {
+                runtime.failure = "Multiple controls match. Specify click_text with near X,Y or activate a unique #ID."
+                runtime.detail = runtime.failure
+                return .continued(mutatedOS: false)
+            }
+            let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let match = await capture.locateForClick(query, near: desktopHint)
+            guard !cancelCheck(), let owner, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else {
+                throw InputExecutionError.interruptedByUser
+            }
+            if let match {
                 try await executor.click(button: button, count: count, at: match.desktopPoint, isCancelled: cancelCheck)
                 let picPt = frame.transform.toPicturePoint(desktopPoint: match.desktopPoint) ?? match.desktopPoint
                 runtime.detail = "OCR matched \"\(match.matchedText)\" at (\(Int(picPt.x)),\(Int(picPt.y)))"
                 return .continued(mutatedOS: true)
             }
-            // Fallback to AX label match if OCR did not find the text (e.g. icon accessibility title)
-            if let nodes = observation.root?.matches(query), nodes.count == 1, let f = nodes[0].frame, !f.isEmpty, f.height <= 64 {
+            // Revalidate the handle. The page may have changed during OCR.
+            if let nodes = observation.root?.matches(query), nodes.count == 1,
+               let app = NSWorkspace.shared.frontmostApplication,
+               let live = axSnapshotter.liveNode(nodes[0].id, pid: app.processIdentifier, expected: nodes[0]),
+               let f = live.frame, !f.isEmpty, f.height <= 64 {
                 let pt = CGPoint(x: f.midX, y: f.midY)
                 try await executor.click(button: button, count: count, at: pt, isCancelled: cancelCheck)
                 let picPt = frame.transform.toPicturePoint(desktopPoint: pt) ?? pt
                 runtime.detail = "AX matched \"\(nodes[0].label)\" at (\(Int(picPt.x)),\(Int(picPt.y)))"
                 return .continued(mutatedOS: true)
             }
-            runtime.failure = "Text '\(query)' was not found on screen. Check exact visible spelling or use coordinates."
+            runtime.failure = "No unique visible match for '\(query)'. Check spelling, use near X,Y or activate a unique #ID."
             runtime.detail = runtime.failure
             return .continued(mutatedOS: false)
 
@@ -1719,11 +1753,13 @@ public final class AgentCoordinator {
             switch command {
             case let .focus(target), let .press(target):
                 // If AX couldn't resolve a named control (e.g. custom sidebar tab or web button), fall back to Retina OCR click!
-                if runtime.failure != nil, !target.hasPrefix("#") {
-                    let cap = capture
-                    if let match = await Task.detached(priority: .userInitiated, operation: {
-                        cap.locateText(target)
-                    }).value {
+                if case .press = command, runtime.failure != nil, !target.hasPrefix("#"),
+                   runtime.expectedControl == nil, observation.root?.matches(target).isEmpty == true {
+                    let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    if let match = await capture.locateForClick(target) {
+                        guard !cancelCheck(), let owner, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else {
+                            throw InputExecutionError.interruptedByUser
+                        }
                         runtime.failure = nil
                         try await executor.click(button: .left, count: 1, at: match.desktopPoint, isCancelled: cancelCheck)
                         runtime.detail = "OCR fallback matched \"\(match.matchedText)\""
@@ -1765,8 +1801,7 @@ public final class AgentCoordinator {
             return .researched(findings, resume: resume)
 
         case .inspect:
-            let snap = axSnapshotter.captureSnapshot(for: activeTargetApp())
-            pendingInspectionText = snap.renderCompact(transform: frame.transform, maxLines: 140)
+            runtime.detail = "Requested a fresh inspection"
             return .continued(mutatedOS: false)
 
         case .confirm, .cancelConfirmation:
@@ -1823,21 +1858,25 @@ public final class AgentCoordinator {
             try await runtime.run(.waitFor(.app, appName), capture: capture, stale: cancelCheck)
             return .continued(mutatedOS: runtime.failure == nil)
 
-        case let .openURL(rawURL):
-            guard let url = Self.navigationURL(rawURL), NSWorkspace.shared.open(url) else {
-                runtime.failure = "URL could not be opened"
-                return .continued(mutatedOS: false)
-            }
-            runtime.detail = "Browser accepted request; content not yet verified"
-            return .continued(mutatedOS: true)
-
-        case let .openURLInApp(rawURL, appName):
-            guard let url = Self.navigationURL(rawURL) else {
+        case let .openURL(rawURL), let .openURLInApp(rawURL, _):
+            guard let url = URL(string: rawURL.contains("://") ? rawURL : "https://" + rawURL),
+                  let target = NavigationTarget(url) else {
                 runtime.failure = "Invalid navigation URL"
                 return .continued(mutatedOS: false)
             }
-            openURL(url, inApplicationNamed: appName)
-            runtime.detail = "Navigation requested; content not yet verified"
+            var browser: URL?
+            if case let .openURLInApp(_, name) = action {
+                guard let app = resolveAppURL(named: name) else {
+                    runtime.failure = "Requested browser unavailable"
+                    return .continued(mutatedOS: false)
+                }
+                browser = app
+                _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            } else if !NSWorkspace.shared.open(url) {
+                runtime.failure = "URL could not be opened"
+                return .continued(mutatedOS: false)
+            }
+            _ = try await runtime.verifyNavigation(target, browser: browser, stale: cancelCheck)
             return .continued(mutatedOS: true)
 
         case let .done(summary):
@@ -1922,38 +1961,7 @@ public final class AgentCoordinator {
     }
 
     private func resolveAppURL(named name: String) -> URL? {
-        let workspace = NSWorkspace.shared
-        if let appURL = workspace.urlForApplication(withBundleIdentifier: name) {
-            return appURL
-        }
-        let clean = name.hasSuffix(".app") ? name : "\(name).app"
-        let candidates = [
-            "/Applications/\(clean)",
-            "/System/Applications/\(clean)",
-            "/System/Applications/Utilities/\(clean)",
-            NSHomeDirectory() + "/Applications/\(clean)",
-        ]
-        for path in candidates where FileManager.default.fileExists(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-        return nil
-    }
-
-    private static func navigationURL(_ raw: String) -> URL? {
-        guard let url = URL(string: raw.contains("://") ? raw : "https://" + raw),
-              ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
-        return url
-    }
-
-    private func openURL(_ url: URL, inApplicationNamed appName: String) {
-        if let appURL = resolveAppURL(named: appName) {
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-            return
-        }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", appName, url.absoluteString]
-        try? proc.run()
+        DesktopRuntime.installedApp(name)
     }
 
     private func openApplication(named name: String) {
