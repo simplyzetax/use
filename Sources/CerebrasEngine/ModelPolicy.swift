@@ -71,6 +71,12 @@ public struct TurnRoute: Sendable {
     public let reason: String
 
     public init(_ config: EngineConfiguration, turn: Int, failures: Int, loop: Bool, goal: String, dialog: Bool, noChange: Bool = false, gameplay: Bool = false) {
+        if let cli = config.provider.subscription {
+            model = config.model
+            effort = .high
+            reason = cli.name
+            return
+        }
         let complex = goal.count > 240 || goal.range(of: #"\b(analys\w*|vergleich\w*|compare|investigate|debug|plan\w*|optimi\w*|besser|schöner|design\w*|format\w*|styl\w*|gestalt\w*|erstell\w*|create|improve|beautif\w*|organiz\w*)\b"#,
             options: [.regularExpression, .caseInsensitive]) != nil
         let recovery = config.recoveryModel.trimmingCharacters(in: .whitespacesAndNewlines)

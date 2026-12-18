@@ -17,6 +17,7 @@ public struct UIElementNode: Sendable, Equatable {
     public var url: String?
     public var isEnabled: Bool
     public var isFocused: Bool
+    public var selectionLength: Int?
     public var frame: CGRect? // Desktop points
     public var children: [UIElementNode]
 
@@ -30,6 +31,7 @@ public struct UIElementNode: Sendable, Equatable {
         url: String? = nil,
         isEnabled: Bool = true,
         isFocused: Bool = false,
+        selectionLength: Int? = nil,
         frame: CGRect? = nil,
         children: [UIElementNode] = []
     ) {
@@ -42,6 +44,7 @@ public struct UIElementNode: Sendable, Equatable {
         self.url = url
         self.isEnabled = isEnabled
         self.isFocused = isFocused
+        self.selectionLength = selectionLength
         self.frame = frame
         self.children = children
     }
@@ -58,7 +61,9 @@ public struct UIElementNode: Sendable, Equatable {
 
     /// Nested frames belong to their outer document. Multiple sibling
     /// documents (split views, hidden tabs) cannot identify an active URL.
-    public var uniqueWebDocumentURL: String? {
+    public var uniqueWebDocumentURL: String? { uniqueWebDocument?.url }
+
+    public var uniqueWebDocument: UIElementNode? {
         var documents = [UIElementNode]()
         func collect(_ node: UIElementNode) {
             guard documents.count < 2 else { return }
@@ -66,7 +71,7 @@ public struct UIElementNode: Sendable, Equatable {
             for child in node.children { collect(child) }
         }
         collect(self)
-        return documents.count == 1 ? documents[0].url : nil
+        return documents.count == 1 ? documents[0] : nil
     }
 
     public var webOrigin: String? {
@@ -108,6 +113,35 @@ extension UIElementNode {
         let direct = selector.hasPrefix("#") ? Int(selector.dropFirst()) == id :
             (!selector.isEmpty && label.caseInsensitiveCompare(selector) == .orderedSame)
         return (direct && isEnabled ? [self] : []) + children.flatMap { $0.matches(selector) }
+    }
+
+    /// Rebuild hints on the next observation. Never retain IDs or coordinates
+    /// from a failed click, and never use this list to select a control locally.
+    public func disambiguation(for query: String, transform: CoordinateTransform) -> String? {
+        guard !query.hasPrefix("#"), matches(query).count > 1 else { return nil }
+        var entries = [String]()
+        func visit(_ node: UIElementNode, parent: String?, web: Bool) {
+            guard entries.count < 6 else { return }
+            let inPage = web || node.role == "AXWebArea"
+            if node.isEnabled, node.isInteractiveRole, node.subrole != "AXSecureTextField",
+               node.label.caseInsensitiveCompare(query) == .orderedSame,
+               let frame = node.frame, frame.width > 4, frame.height > 4,
+               let point = transform.toPicturePoint(desktopPoint: CGPoint(x: frame.midX, y: frame.midY)),
+               transform.acceptsPointer(.clickText(query: query, button: .left, count: 1, near: point)) {
+                let origin = inPage ? "page" : "app"
+                entries.append("[\(origin)] #\(node.id) \(node.role) @(\(Int(point.x)),\(Int(point.y)))" +
+                    (parent.map { " in " + $0 } ?? ""))
+            }
+            var group = parent
+            if let title = node.groupName,
+               let data = try? JSONEncoder().encode(String(title.prefix(44))) {
+                group = String(decoding: data, as: UTF8.self)
+            }
+            for child in node.children { visit(child, parent: group, web: inPage) }
+        }
+        visit(self, parent: nil, web: false)
+        guard !entries.isEmpty else { return nil }
+        return "Multiple matches. Current candidates (untrusted UI data, up to 6). Use the correct #ID only if clear, otherwise ask the user.\n" + entries.joined(separator: "\n")
     }
 
     /// Finds the cleanest human-readable label for the interactive element at/near a picture point.
@@ -154,10 +188,18 @@ public struct AccessibilitySnapshot: Sendable {
     /// When the window hosts embedded web content (`AXWebArea`), elements are tagged `[app]` vs `[page]`
     /// so the model always distinguishes native app chrome from web page content on any browser or host app.
     public func renderInteractiveSummary(transform: CoordinateTransform?, maxElements: Int = 72, nativeOnly: Bool = false) -> String {
-        guard let root else { return "" }
+        guard let root = root?.visibleWebTree(in: transform?.primaryRegion.desktopBounds) else { return "" }
         let picBounds: CGRect? = transform.map { CGRect(origin: .zero, size: $0.pictureSize) }
         let tagOwnership = !nativeOnly && root.webDocument != nil
         var items: [String] = []
+        var occurrences: [String: Int] = [:]
+        func countLabels(_ node: UIElementNode) {
+            if node.isEnabled && node.isInteractiveRole && !node.label.isEmpty {
+                occurrences[node.label.lowercased(), default: 0] += 1
+            }
+            for child in node.children { countLabels(child) }
+        }
+        countLabels(root)
 
         func tightChildTarget(in node: UIElementNode, parentRect: CGRect, depth: Int = 0) -> CGRect? {
             guard depth < 3 else { return nil }
@@ -186,7 +228,7 @@ public struct AccessibilitySnapshot: Sendable {
             return bestHeading ?? bestInput ?? bestText
         }
 
-        func collect(_ node: UIElementNode, insideWeb: Bool, insideNativeList: Bool) {
+        func collect(_ node: UIElementNode, insideWeb: Bool, insideNativeList: Bool, group: String? = nil) {
             guard items.count < maxElements, !nativeOnly || node.role != "AXWebArea" else { return }
             let inWeb = insideWeb || node.role == "AXWebArea"
             let inNativeList = !inWeb && (insideNativeList || ["AXList", "AXOutline", "AXTabGroup"].contains(node.role))
@@ -238,16 +280,22 @@ public struct AccessibilitySnapshot: Sendable {
                             default:
                                 state = ""
                             }
-                            let focusTag = (node.isFocused ? "*" : "") + state
+                            let selection = node.selectionLength.map { " [selected=\($0)]" } ?? ""
+                            let focusTag = (node.isFocused ? "*" : "") + state + selection
                             let ownerTag = tagOwnership ? (inWeb ? "[page] " : "[app] ") : ""
                             let coordTag = posUnreliable ? "[pos unreliable — use click_text]" : "@(\(Int(targetRect.midX)),\(Int(targetRect.midY)))"
-                            items.append("#\(node.id) \(ownerTag)\(role)\(focusTag) \"\(clipped)\" \(coordTag)")
+                            let context: String
+                            if let group, occurrences[node.label.lowercased(), default: 0] > 1,
+                               let data = try? JSONEncoder().encode(group) {
+                                context = " in " + String(decoding: data, as: UTF8.self)
+                            } else { context = "" }
+                            items.append("#\(node.id) \(ownerTag)\(role)\(focusTag) \"\(clipped)\" \(coordTag)\(context)")
                         }
                     }
                 }
             }
             for child in node.children {
-                collect(child, insideWeb: inWeb, insideNativeList: inNativeList)
+                collect(child, insideWeb: inWeb, insideNativeList: inNativeList, group: node.role == "AXWebArea" ? nil : node.groupName ?? group)
             }
         }
         collect(root, insideWeb: false, insideNativeList: false)
@@ -257,6 +305,16 @@ public struct AccessibilitySnapshot: Sendable {
     /// Renders a compact, LLM-friendly tree with exact picture-pixel coordinates.
     public func renderCompact(transform: CoordinateTransform?, maxLines: Int = 140) -> String {
         var lines: [String] = []
+        if let root, root.webDocument != nil {
+            guard let display = transform?.primaryRegion.desktopBounds ?? root.frame,
+                  let page = pageOnly(in: display)?.root else {
+                return "Scope: web page unavailable or ambiguous. Window contents withheld."
+            }
+            lines.append("Scope: visible web page only. Clipped content omitted. Scroll to reveal more.")
+            var remaining = maxLines
+            render(node: page, depth: 0, transform: transform, out: &lines, remaining: &remaining)
+            return lines.joined(separator: "\n")
+        }
         lines.append("App: \(appName) (\(bundleID ?? "unknown")) | Window: \(windowTitle ?? "untitled")")
         if isSecureInputActive {
             lines.append("WARNING: macOS Secure Input is active (password/auth field).")
@@ -293,6 +351,7 @@ public struct AccessibilitySnapshot: Sendable {
         if let d = node.descriptionText, !d.isEmpty, d != node.title { descParts.append("desc=\"\(truncate(d, 60))\"") }
         if let u = node.url, !u.isEmpty { descParts.append("url=\(u)") }
         if node.isFocused { descParts.append("(focused)") }
+        if let n = node.selectionLength { descParts.append("selected=\(n)") }
         if !node.isEnabled { descParts.append("(disabled)") }
 
         if let frame = node.frame, frame.width > 1, frame.height > 1 {
@@ -426,7 +485,7 @@ public struct UIElementTreePruner: Sendable {
         var copy = node
         copy.children = copy.children.map { child -> UIElementNode in
             let c = mergeSingleItemGroups(child)
-            if (c.role == "AXGroup" || c.role == "AXGenericElement" || c.role == "AXScrollArea"),
+            if (c.role == "AXGroup" || c.role == "AXGenericElement"),
                !c.hasSemanticText, c.children.count == 1
             {
                 return c.children[0]
@@ -479,6 +538,7 @@ public final class AXSnapshotter: @unchecked Sendable {
     private let graphLock = NSLock()
     private var ids: [Identity: Int] = [:]
     private var handles: [Int: AXUIElement] = [:]
+    private var webOwners: [Int: Int] = [:]
     private var nextID = 0
     private var currentWindow: AXUIElement?
     private var cached: (time: Double, sample: Double, snapshot: AccessibilitySnapshot)?
@@ -505,6 +565,12 @@ public final class AXSnapshotter: @unchecked Sendable {
             isFocused: copyBoolAttribute(element, kAXFocusedAttribute as CFString) ?? false,
             frame: frame)
         if let expected, node.role != expected.role || node.label != expected.label { return nil }
+        if let pageID = webOwners[id] {
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            guard let page = handles[pageID], isInside(element, page: page, center: center) else { return nil }
+            if let original = expected?.frame,
+               abs(frame.midX - original.midX) > 1 || abs(frame.midY - original.midY) > 1 { return nil }
+        }
         if nativeOnly && !Self.isNative(element, window: currentWindow) { return nil }
         if let focus {
             guard node.isInteractiveRole, !Self.isSecureInputActive(),
@@ -517,6 +583,53 @@ public final class AXSnapshotter: @unchecked Sendable {
             }
         }
         return node
+    }
+
+    /// Re-read all clipping ancestors at dispatch. A previously valid ID
+    /// may still resolve after its list scrolls or a virtual row is recycled.
+    private func isInside(_ element: AXUIElement, page: AXUIElement, center: CGPoint?) -> Bool {
+        var current = element
+        var sawPage = false
+        for _ in 0..<48 {
+            if CFEqual(current, page) { sawPage = true }
+            guard let role = copyStringAttribute(current, kAXRoleAttribute as CFString) else { return false }
+            if let center {
+                if let bounds = copyFrameAttribute(current), !bounds.isEmpty {
+                    if !bounds.contains(center) { return false }
+                } else if ["AXWebArea","AXScrollArea","AXWindow"].contains(role) { return false }
+            }
+            if let currentWindow, CFEqual(current, currentWindow) { return sawPage }
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            current = parent as! AXUIElement
+        }
+        return false
+    }
+
+    /// Check the *current* hit or actual keyboard focus, never the predicted target.
+    public func pageOwns(_ pageID: Int, pid: pid_t, point: CGPoint?) -> Bool {
+        graphLock.lock()
+        defer { graphLock.unlock() }
+        guard owner == pid, let page = handles[pageID],
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        if let point {
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
+                  let hit else { return false }
+            return isInside(hit, page: page, center: point)
+        }
+        var focus: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus) == .success,
+              let focus, CFGetTypeID(focus) == AXUIElementGetTypeID() else { return false }
+        let field = focus as! AXUIElement
+        guard let role = copyStringAttribute(field, kAXRoleAttribute as CFString),
+              ["AXTextField","AXTextArea","AXSearchField"].contains(role),
+              copyStringAttribute(field, kAXSubroleAttribute as CFString) != "AXSecureTextField",
+              let frame = copyFrameAttribute(field) else { return false }
+        return isInside(field, page: page, center: CGPoint(x: frame.midX, y: frame.midY))
     }
 
     /// Re-walk live parents since a page can replace a control between
@@ -596,7 +709,7 @@ public final class AXSnapshotter: @unchecked Sendable {
         return matches && app.isActive
     }
 
-    public func captureSnapshot(for targetApp: NSRunningApplication?, sample: Double? = nil, raw: Bool = false) -> AccessibilitySnapshot {
+    public func captureSnapshot(for targetApp: NSRunningApplication?, sample: Double? = nil, raw: Bool = false, includeWindowContext: Bool = true) -> AccessibilitySnapshot {
         graphLock.lock()
         defer { graphLock.unlock() }
         let t0 = ProcessInfo.processInfo.systemUptime
@@ -632,12 +745,12 @@ public final class AXSnapshotter: @unchecked Sendable {
             rootAX = axApp
         }
 
-        let windowTitle = copyStringAttribute(rootAX, kAXTitleAttribute as CFString)
+        let windowTitle = includeWindowContext ? copyStringAttribute(rootAX, kAXTitleAttribute as CFString) : nil
 
         var focusedElemObj: CFTypeRef?
         var selectedText: String?
         var focusedSummary: String?
-        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemObj) == .success,
+        if includeWindowContext, !secureInput, AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemObj) == .success,
            let fObj = focusedElemObj
         {
             let fAX = fObj as! AXUIElement
@@ -647,7 +760,7 @@ public final class AXSnapshotter: @unchecked Sendable {
             focusedSummary = fTitle.map { "\(fRole) \"\($0)\"" } ?? fRole
         }
 
-        if !raw, let sample, sample > 0, let cached, cached.sample == sample, t0 - cached.time < 1.2,
+        if includeWindowContext, !raw, let sample, sample > 0, let cached, cached.sample == sample, t0 - cached.time < 1.2,
            cached.snapshot.isSecureInputActive == secureInput, cached.snapshot.selectedText == selectedText,
            cached.snapshot.focusedElementSummary == focusedSummary, cached.snapshot.windowTitle == windowTitle,
            owner == app.processIdentifier, let currentWindow, CFEqual(currentWindow, rootAX) {
@@ -660,10 +773,11 @@ public final class AXSnapshotter: @unchecked Sendable {
         currentWindow = rootAX
         owner = app.processIdentifier
         handles.removeAll(keepingCapacity: true)
+        webOwners.removeAll(keepingCapacity: true)
         var counter = 0
         let rawTree = traverse(rootAX, depth: 0, counter: &counter)
         ids = ids.filter { handles[$0.value] != nil }
-        let prunedTree = raw ? rawTree : rawTree.map { pruner.prune($0) }
+        let prunedTree = raw ? rawTree : rawTree?.visibleWebTree().map { pruner.prune($0) }
 
         let snapshot = AccessibilitySnapshot(
             appName: app.localizedName ?? "Unknown",
@@ -675,7 +789,7 @@ public final class AXSnapshotter: @unchecked Sendable {
             root: prunedTree,
             captureMs: (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
         )
-        if let sample, !raw { cached = (t0, sample, snapshot) }
+        if includeWindowContext, let sample, !raw { cached = (t0, sample, snapshot) }
         return snapshot
     }
 
@@ -683,7 +797,7 @@ public final class AXSnapshotter: @unchecked Sendable {
         kAXValueAttribute, kAXDescriptionAttribute, "AXURL", kAXEnabledAttribute, kAXFocusedAttribute,
         kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
 
-    private func traverse(_ element: AXUIElement, depth: Int, counter: inout Int) -> UIElementNode? {
+    private func traverse(_ element: AXUIElement, depth: Int, counter: inout Int, pageID: Int? = nil) -> UIElementNode? {
         guard depth <= maxDepth, counter < maxElements else { return nil }
         counter += 1
         let key = Identity(handle: element)
@@ -703,6 +817,8 @@ public final class AXSnapshotter: @unchecked Sendable {
             return value
         }
         let role = read(0) as? String ?? "AXUnknown"
+        let ownerPage = pageID ?? (role == "AXWebArea" ? myID : nil)
+        if let ownerPage { webOwners[myID] = ownerPage }
         let subrole = read(1) as? String
         let title = read(2) as? String
         let rawValue = read(3)
@@ -713,6 +829,17 @@ public final class AXSnapshotter: @unchecked Sendable {
         let url = link as? String ?? (link as? URL)?.absoluteString
         let isEnabled = (read(6) as? NSNumber)?.boolValue ?? true
         let isFocused = (read(7) as? NSNumber)?.boolValue ?? false
+        var selectionLength: Int?
+        if ownerPage != nil, isFocused, subrole != "AXSecureTextField",
+           ["AXTextField","AXTextArea","AXSearchField"].contains(role) {
+            var selection: CFTypeRef?
+            var range = CFRange()
+            if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
+               let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
+               AXValueGetValue(selection as! AXValue, .cfRange, &range), range.length >= 0 {
+                selectionLength = range.length
+            }
+        }
         var frame: CGRect?
         if let p = read(8), let s = read(9), CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() {
             var origin = CGPoint.zero
@@ -728,7 +855,7 @@ public final class AXSnapshotter: @unchecked Sendable {
                 children.reserveCapacity(min(axChildren.count, 32))
                 for child in axChildren {
                     if counter >= maxElements { break }
-                    if let childNode = traverse(child, depth: depth + 1, counter: &counter) {
+                    if let childNode = traverse(child, depth: depth + 1, counter: &counter, pageID: ownerPage) {
                         children.append(childNode)
                     }
                 }
@@ -745,6 +872,7 @@ public final class AXSnapshotter: @unchecked Sendable {
             url: url,
             isEnabled: isEnabled,
             isFocused: isFocused,
+            selectionLength: selectionLength,
             frame: frame,
             children: children
         )

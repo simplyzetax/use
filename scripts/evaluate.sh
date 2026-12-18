@@ -28,8 +28,12 @@ check() {
 check workflows.tsv workflows Evals/workflows.json
 check transfer.tsv workflows Evals/transfer.json
 check holdout.tsv workflows Evals/holdout.json
+check realtime.txt realtime-check --self-test
 check ocr.txt ocr-check
 if "$traces"; then check replay.json replay; fi
-if "$desktop"; then check desktop.txt ax-check Evals/desktop.json; fi
+if "$desktop"; then
+    check desktop.txt ax-check Evals/desktop.json
+    check page.txt ax-page-check
+fi
 echo "Reports: $report"
 exit "$failed"

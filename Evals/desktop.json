@@ -10,5 +10,6 @@
   {"goal":"Click Open", "buttons":["Open","Open Recent","Close"], "target":0},
   {"goal":"Klicke auf Suche", "buttons":["Suchen","Suche","Suchen und Ersetzen"], "target":1},
   {"goal":"Click Project 12", "buttons":["Project 1","Project 2","Project 12"], "target":2},
+  {"goal":"Click Permissions", "buttons":["Permissions","Cancel","Permissions"], "target":2, "chooseLowerDuplicate":true},
   {"goal":"Click Next", "buttons":["Next","Back","Finish"], "target":0}
 ]

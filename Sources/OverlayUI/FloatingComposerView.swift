@@ -90,6 +90,7 @@ public final class ComposerViewModel: ObservableObject {
     @Published public var chatMessages: [ChatMessage] = []
     @Published public var showChatHistory: Bool = false
     public var onNewConversation: (() -> Void)?
+    @Published public var harnessFeedback: String?
     @Published public var showTimingHUD: Bool = true
     @Published public var speedTier: SpeedTier = .fastest
     @Published public var latestTelemetry: TurnTelemetry?
@@ -116,6 +117,7 @@ public final class ComposerViewModel: ObservableObject {
     public var onChangeSpeedTier: ((SpeedTier) -> Void)?
     public var onClearDrawings: (() -> Void)?
     public var onDismissComposer: (() -> Void)?
+    public var onReviewLatestTrace: (() -> Void)?
     public var onExportLatestTrace: (() -> Void)?
     public var onDesiredHeightChanged: ((CGFloat) -> Void)?
 
@@ -580,6 +582,20 @@ public struct FloatingComposerView: View {
                 }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             }
 
+            if let feedback = viewModel.harnessFeedback {
+                HStack(alignment: .top) {
+                    Image(systemName: "stethoscope").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Harness feedback").font(.caption.bold())
+                        Text(verbatim: feedback).font(.caption).textSelection(.enabled).lineLimit(5)
+                    }
+                    Spacer()
+                    Button { viewModel.harnessFeedback = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).help("Dismiss feedback")
+                }
+                .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+
             // Error Banner (if any)
             if let err = viewModel.errorBanner ?? voice.lastError {
                 HStack(spacing: 6) {
@@ -589,6 +605,10 @@ public struct FloatingComposerView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(3)
                     Spacer()
+                    if !viewModel.isRunning, viewModel.errorBanner != nil {
+                        Button("Review") { viewModel.onReviewLatestTrace?() }
+                            .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold))
+                    }
                     Button("Export Trace") {
                         viewModel.onExportLatestTrace?()
                     }
@@ -709,6 +729,13 @@ public struct FloatingComposerView: View {
                             .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        if !viewModel.isRunning {
+                            Button { viewModel.onReviewLatestTrace?() } label: {
+                                Image(systemName: "stethoscope").font(.system(size: 11))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Review the latest run with Codex or Claude Code…")
+                        }
                         Button {
                             viewModel.onExportLatestTrace?()
                         } label: {
@@ -871,6 +898,8 @@ public struct FloatingComposerView: View {
 // MARK: - Native Settings & TCC Permissions View
 
 public struct SettingsPayload: Sendable {
+    public var codexModel = ProviderPreset.codex.defaultModel
+    public var claudeModel = ProviderPreset.claude.defaultModel
     public var provider: ProviderPreset
     public var cerebrasApiKey: String
     public var openRouterApiKey: String
@@ -947,6 +976,9 @@ public struct SettingsSheetView: View {
     @State private var selectedNotePath: String?
     @State private var editingNoteContent: String = ""
     @State private var copiedTraceID: String?
+    @State private var stepsTrace: SessionTraceSummary?
+    @State private var reviewTrace: SessionTraceSummary?
+    @State private var reviewDemo = false
     public var onSave: (SettingsPayload) -> Void
     public var onRequestScreenPermission: () -> Void
     public var onRequestAccessibilityPermission: () -> Void
@@ -972,6 +1004,7 @@ public struct SettingsSheetView: View {
 
     public init(
         payload: SettingsPayload,
+        reviewLatest: Bool = false,
         onSave: @escaping (SettingsPayload) -> Void,
         onRequestScreenPermission: @escaping () -> Void,
         onRequestAccessibilityPermission: @escaping () -> Void,
@@ -984,6 +1017,7 @@ public struct SettingsSheetView: View {
         onClose: @escaping () -> Void
     ) {
         _payload = State(initialValue: payload)
+        _reviewTrace = State(initialValue: reviewLatest ? payload.recentTraces.first : nil)
         self.onSave = onSave
         self.onRequestScreenPermission = onRequestScreenPermission
         self.onRequestAccessibilityPermission = onRequestAccessibilityPermission
@@ -1007,6 +1041,19 @@ public struct SettingsSheetView: View {
                 .pickerStyle(.segmented)
 
                 switch payload.provider {
+                case .codex, .claude:
+                    let cli: SubscriptionCLI = payload.provider == .codex ? .codex : .claude
+                    Picker("Model", selection: cli == .codex ? $payload.codexModel : $payload.claudeModel) {
+                        ForEach(cli.models, id: \.self) { model in
+                            Text(model == "default" ? "CLI default" : model).tag(model)
+                        }
+                    }
+                    if cli.executable == nil {
+                        Label("Install \(cli.name) and sign in first.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                    Text("Uses your \(cli == .codex ? "ChatGPT" : "Claude") sign-in and plan limits. Each turn sends the task, screen, controls and relevant memory to \(cli.name). The CLI proposes steps. Use checks and performs them on your Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
                 case .cerebras:
                     SecureField("Cerebras API Key (or CEREBRAS_API_KEY env)", text: $payload.cerebrasApiKey)
                     TextField("Model ID", text: $payload.cerebrasModel)
@@ -1035,28 +1082,31 @@ public struct SettingsSheetView: View {
                     TextField("Chat Completions URL", text: $payload.customEndpointURLString)
                 }
 
-                Picker("Desktop commands", selection: $payload.desktopProtocol) {
-                    ForEach(DesktopProtocol.allCases, id: \.self) { mode in
-                        Text(mode.rawValue.capitalized).tag(mode)
+                if payload.provider.subscription == nil {
+                    Picker("Desktop commands", selection: $payload.desktopProtocol) {
+                        ForEach(DesktopProtocol.allCases, id: \.self) { mode in
+                            Text(mode.rawValue.capitalized).tag(mode)
+                        }
                     }
-                }
-                Toggle("Adjust reasoning and recover from failed steps", isOn: $payload.automaticRouting)
-                if payload.automaticRouting && payload.provider == .openRouter && payload.openRouterRouting == .autoLatency {
-                    TextField("Recovery model (optional)", text: $payload.recoveryModel)
-                    Text("After three failed steps this model can receive the task and current screen through OpenRouter. Clear to keep one model.")
+                    Toggle("Adjust reasoning and recover from failed steps", isOn: $payload.automaticRouting)
+                    if payload.automaticRouting && payload.provider == .openRouter && payload.openRouterRouting == .autoLatency {
+                        TextField("Recovery model (optional)", text: $payload.recoveryModel)
+                        Text("After three failed steps this model can receive the task and current screen through OpenRouter. Clear to keep one model.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Toggle("Plan ahead while applications load", isOn: $payload.lookahead)
+                    Toggle("Clef 2 visual reflexes & semantic await (OpenRouter)", isOn: $payload.clefReflexEnabled)
+                    Text("Uses cloudflare/clef-2 via OpenRouter (~450 ms, $0.0003/check) for `await \"condition\"` and high-confidence loading/popup/login reflexes.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("Plan ahead while applications load", isOn: $payload.lookahead)
-                Toggle("Clef 2 visual reflexes & semantic await (OpenRouter)", isOn: $payload.clefReflexEnabled)
-                Text("Uses cloudflare/clef-2 via OpenRouter (~450 ms, $0.0003/check) for `await \"condition\"` and high-confidence loading/popup/login reflexes.")
-                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Speed Tier", selection: $payload.speedTier) {
                     ForEach(SpeedTier.allCases, id: \.self) { tier in
                         Text(tier.displayName).tag(tier)
                     }
                 }
                 .pickerStyle(.segmented)
-                Text(payload.speedTier.explanation)
+                Text(payload.provider.subscription == nil ? payload.speedTier.explanation :
+                    "CLI reasoning stays high. Speed Tier controls cursor movement and confirmation checks. Voice uses the separate setting below.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Show AVASTiming Latency & Cache HUD", isOn: $payload.showTimingHUD)
             }
@@ -1187,6 +1237,16 @@ public struct SettingsSheetView: View {
                 }
             }
 
+            Section("Harness Review") {
+                Text("Ask Codex or Claude Code why a run failed and what feedback or tools would help. Preview each request before sending it with your CLI login.")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Button("Review latest run…") { reviewTrace = payload.recentTraces.first }
+                        .disabled(payload.recentTraces.first == nil || payload.recentTraces.first?.finalStatus == "running")
+                    Button("Try synthetic example…") { reviewDemo = true }
+                }
+            }
+
             Section("Debug Traces & Thread Export") {
                 HStack(spacing: 8) {
                     Button("Export All Recent…") {
@@ -1219,6 +1279,11 @@ public struct SettingsSheetView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            Button("Steps…") { stepsTrace = trace }
+                                .controlSize(.small)
+                            Button("Review…") { reviewTrace = trace }
+                                .disabled(trace.finalStatus == "running")
+                                .controlSize(.small)
                             Button(copiedTraceID == trace.id ? "Copied!" : "Copy Path") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(trace.reportURL.path, forType: .string)
@@ -1242,6 +1307,9 @@ public struct SettingsSheetView: View {
         }
         .formStyle(.grouped)
         .frame(width: 540, height: 660)
+        .sheet(item: $stepsTrace) { TraceStepsView(trace: $0) }
+        .sheet(item: $reviewTrace) { HarnessReviewView(trace: $0) }
+        .sheet(isPresented: $reviewDemo) { HarnessReviewView(trace: nil) }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Close") { onClose() }

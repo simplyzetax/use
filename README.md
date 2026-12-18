@@ -12,11 +12,20 @@ After an open_url command, Use discards actions planned on the previous screen. 
 
 | Enter in the composer | What happens |
 | --- | --- |
+| `/page Find the visible invoice total` | Work on one visible web page. The model receives a masked image, page controls and page-only inspection. |
 | `/fill` | Preview a batch of file renames locally. |
 | `/column Add 19% VAT to these prices` | Select visible labels, preview a new column and pin results to the window. |
 | `Recherchiere im Web die Öffnungszeiten des Louvre` | Let the agent choose a background lookup for an explicit research request. |
 | `/web Compare https://swift.org and https://www.rust-lang.org` | Read up to three public HTTPS pages in the background. |
 | `/skills` | Review previously verified navigation steps and saved rename patterns. |
+
+### Page mode
+
+Start a new request with `/page ` and keep the target browser window unobstructed. Use requires one identifiable web document and stops if its identity changes. The model starts with fresh context, without earlier chat, learned notes or custom instructions. Only the visible web document is retained in the Accessibility snapshot. Use masks the rest of the picture before recording, OCR and model input. The screenshot mask is rectangular. Anything visible over or within that rectangle may still appear, including popovers. The page itself may contain sensitive information. Local traces are still recorded.
+
+Use keeps a short change history for the current page task. It summarizes up to 20 observations using control IDs, positions, focus and selection length when available. It excludes field values and labels. A wait for a requested page condition checks for changes in the visible Accessibility tree for up to 2.6 seconds. The model must verify the condition using the next observation.
+
+Page mode permits a limited set of controls, clicks, scrolling at explicit coordinates, and editing inside a focused field. Model-directed searches, launching apps, menu commands, file access and general shortcuts are disabled. The page can still react to clicks, so only use trusted pages and supervise the run. Without the prefix, regular desktop sessions can still include the surrounding desktop and native controls.
 
 ### File Autofill
 
@@ -65,6 +74,25 @@ When the target is the host app, the planner receives native controls and actual
 - Exact single-step requests for supported shortcuts, scrolling, installed apps, public HTTPS links and unique controls can run locally. For multi-step app launches Use prepares app notes and possible next controls while waiting. It rechecks the app, user input, role and label before focusing a field or selecting a tab. Late predictions are discarded.
 - OpenRouter defaults to DeepSeek Flash 1214 for new settings. Use keeps your saved model. Automatic routing increases reasoning on difficult steps and can send the task and current screen to the recovery model (default Claude Haiku 5.5) after three failures on automatic latency routing. Clear the recovery model or disable automatic routing in Settings to opt out. Settings also control lookahead and native vs. text commands.
 - Use reads the public OpenRouter model catalog for image, tool and reasoning support. A model switch starts with a fresh screen, the user goal and recent actions. Ordinary tasks send at most one full image and one cumulative crop at a time. Motion comparison can send two consecutive frames. Identical frames reuse the last image in the request history. Traces record the selected model, route, upstream, bytes, image mode, token counts, reported cost and elapsed time.
+
+### Codex and Claude Code
+
+In **Settings → Model Provider**, choose **Codex** or **Claude**, select a model, and save. Use looks for the official CLI in `~/.local/bin`, Homebrew, `/usr/local/bin` or the Codex app. Sign in with `codex login` or `claude auth login` in Terminal first. Use checks for a ChatGPT or Claude account before calling the CLI. Keep the CLI current. A missing login or unsupported CLI version stops the request. The app does not import account credentials or silently retry through a paid API.
+
+**Desktop mode can operate your Mac.** Each step shares your task, relevant history, memory and screen observations with the selected service through its CLI. Each turn consumes subscription usage and may take several seconds. The CLI returns proposed Use commands. Use validates the whole reply before handing those commands to the desktop executor and its usual safeguards. Voice transcription is configured independently. Double Escape stops the run.
+
+Open **Settings → Debug Traces & Thread Export → Steps…** to inspect commands, outcomes, timings and optional model feedback locally. **Review…** opens a separate diagnostic prompt with selected event categories. Inspect it before sending it to either reviewer. You can try **Harness Review** with a synthetic example. Advice is displayed as text only. See [the evaluation guide](Evals/README.md) to compare models on generated windows without letting them control the desktop.
+
+### Updating the signed app
+
+`scripts/build-app.sh --package-only` creates a signed build without replacing the installation. For a locally signed installation the build reuses the certificate identified by the installed app. Before replacing an app the installer verifies both signing requirements. A missing local identity or incompatible requirement stops the replacement. To check the installed app's existing permissions without requesting them, use the app process itself.
+
+```sh
+report="$(mktemp)"
+open -n -W -g --stdout "$report" /Applications/Use.app --args --check-permissions
+cat "$report"
+rm "$report"
+```
 
 ## Agent evaluations
 

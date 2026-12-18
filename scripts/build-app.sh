@@ -9,6 +9,22 @@ CERT_NAME="Use Local Code Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 ensure_signing_identity() {
+    # Keep the existing Use certificate even if a new developer identity was added.
+    # Only match a local private key already present in the signing keychain.
+    if [[ -d "$INSTALL_DIR" ]]; then
+        local requirement fingerprint
+        requirement="$(codesign -dr - "$INSTALL_DIR" 2>&1 || true)"
+        fingerprint="$(printf '%s\n' "$requirement" | sed -nE 's/^designated => identifier "ai\.t3\.use" and certificate root = H"([[:xdigit:]]{40})"$/\1/p' | tr '[:lower:]' '[:upper:]')"
+        if [[ -n "$fingerprint" ]]; then
+            if ! security find-identity -p codesigning "$KEYCHAIN" | grep -F "$fingerprint" >/dev/null; then
+                echo "Installed Use signing identity unavailable. Leaving the installation unchanged." >&2
+                return 1
+            fi
+            echo "$fingerprint"
+            return 0
+        fi
+    fi
+
     # 1. Prefer an existing Apple Development / Developer ID identity if present
     local existing_apple
     existing_apple="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"
@@ -150,6 +166,16 @@ if [[ "${1:-}" == "--package-only" ]]; then
     exit 0
 fi
 
+if [[ -d "$INSTALL_DIR" ]]; then
+    old_requirement="$(codesign -dr - "$INSTALL_DIR" 2>&1 | sed -n 's/^designated => //p')"
+    new_requirement="$(codesign -dr - "$APP_DIR" 2>&1 | sed -n 's/^designated => //p')"
+    if [[ -z "$old_requirement" || -z "$new_requirement" ]] ||
+       ! codesign --verify --strict -R="$old_requirement" "$APP_DIR" ||
+       ! codesign --verify --strict -R="$new_requirement" "$INSTALL_DIR"; then
+        echo "Code signing requirements changed. Keeping the installed app and its permissions." >&2
+        exit 1
+    fi
+fi
 echo "==> Installing to $INSTALL_DIR..."
 pkill -x Use 2>/dev/null || true
 sleep 0.3

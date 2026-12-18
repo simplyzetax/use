@@ -94,6 +94,7 @@ enum WorkflowCheck {
                 let response = try await engine.streamNextTurn(observationText: observation, frame: frame,
                     reasoningEffort: .low, onTokenChunk: { _ in })
                 output = response.rawAssistantText
+                if let feedback = response.harnessFeedback { history.append("Harness feedback: " + feedback) }
                 if let usd = response.billedUSD { cost? += usd } else { cost = nil }
             } else {
                 if let fault, fault.index == index { output = fault.reply }
@@ -154,7 +155,13 @@ enum WorkflowCheck {
             task.answer?.isEmpty != true && !task.steps.isEmpty && task.steps.allSatisfy { (2...8).contains($0.labels.count) && $0.labels.indices.contains($0.target) }
         }) else { throw Failure.invalidDataset }
         var config: EngineConfiguration?
-        if args.count > 1 {
+        if args.count >= 2, args[1] == "--cli" {
+            guard (3...4).contains(args.count), let provider = ProviderPreset(rawValue: args[2]),
+                  let cli = provider.subscription else { throw Failure.invalidArguments }
+            let model = args.count == 4 ? args[3] : provider.defaultModel
+            guard cli.models.contains(model) else { throw Failure.invalidArguments }
+            config = EngineConfiguration(provider: provider, model: model)
+        } else if args.count > 1 {
             guard (args.count == 3 || (args.count == 4 && args.last == "--saved-key")), args[1] == "--model"
             else { throw Failure.invalidArguments }
             let key = args.count == 4 ? UserDefaults(suiteName: "ai.t3.use")?.string(forKey: "use.openRouterApiKey")

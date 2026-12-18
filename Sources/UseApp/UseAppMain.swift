@@ -1,5 +1,7 @@
 import ActionDSL
 import AppKit
+import AVFoundation
+import Speech
 import CaptureCore
 import Carbon
 import CerebrasEngine
@@ -16,6 +18,15 @@ struct UseAppLauncher {
     private static let sharedDelegate = UseAppDelegate()
 
     static func main() {
+        // Launch with open -n -W --stdout FILE /Applications/Use.app --args --check-permissions
+        // so macOS evaluates Use itself, without opening a session or requesting permission.
+        if CommandLine.arguments.dropFirst() == ["--check-permissions"] {
+            print("Screen recording granted: \(ScreenCaptureManager.hasScreenRecordingPermission())")
+            print("Accessibility granted: \(DesktopExecutor.hasAccessibilityPermission(prompt: false))")
+            print("Microphone granted: \(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)")
+            print("Speech recognition granted: \(SFSpeechRecognizer.authorizationStatus() == .authorized)")
+            return
+        }
         let app = NSApplication.shared
         app.delegate = sharedDelegate
         app.setActivationPolicy(.accessory) // Menu bar + floating Liquid Glass panel (no Dock clutter)
@@ -154,6 +165,9 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             }
             self.composerModel.responseText = nil
             self.composerPanel?.orderOut(nil)
+        }
+        composerModel.onReviewLatestTrace = { [weak self] in
+            self?.openSettings(reviewLatest: true)
         }
         composerModel.onExportLatestTrace = { [weak self] in
             self?.exportLatestTraceQuick()
@@ -431,7 +445,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(newFrame, display: true, animate: false)
     }
 
-    private func openSettings() {
+    private func openSettings(reviewLatest: Bool = false) {
         let cfg = loadConfiguration()
         let autoLearn = defaults.object(forKey: "use.autoLearn") as? Bool ?? true
         var payload = SettingsPayload(
@@ -456,18 +470,21 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             accessibilityPermissionGranted: DesktopExecutor.hasAccessibilityPermission(prompt: false)
         )
 
-        let routing = loadConfiguration()
-        payload.automaticRouting = routing.automaticRouting
-        payload.lookahead = routing.lookahead
-        payload.clefReflexEnabled = routing.clefReflexEnabled
-        payload.recoveryModel = routing.recoveryModel
-        payload.desktopProtocol = routing.desktopProtocol
+        payload.codexModel = subscriptionModel(.codex)
+        payload.claudeModel = subscriptionModel(.claude)
+        // Keep HTTP preferences when a subscription is selected.
+        payload.automaticRouting = defaults.object(forKey: "use.automaticRouting") as? Bool ?? true
+        payload.lookahead = defaults.object(forKey: "use.lookahead") as? Bool ?? true
+        payload.clefReflexEnabled = defaults.object(forKey: "use.clefReflexEnabled") as? Bool ?? true
+        payload.recoveryModel = defaults.string(forKey: "use.recoveryModel") ?? cfg.recoveryModel
+        payload.desktopProtocol = defaults.string(forKey: "use.desktopProtocol").flatMap(DesktopProtocol.init(rawValue:)) ?? .automatic
         let voiceCfg = loadVoiceConfiguration()
         payload.voiceEngineMode = voiceCfg.mode
         payload.voiceTranscriptionModel = voiceCfg.model
         payload.voiceLanguage = voiceCfg.language
         let view = SettingsSheetView(
             payload: payload,
+            reviewLatest: reviewLatest,
             onSave: { [weak self] newPayload in
                 guard let self else { return }
                 self.defaults.set(newPayload.provider.rawValue, forKey: "use.provider")
@@ -476,6 +493,8 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
                 self.defaults.set(newPayload.customApiKey, forKey: "use.customApiKey")
                 self.defaults.set(newPayload.cerebrasModel, forKey: "use.cerebrasModel")
                 self.defaults.set(newPayload.openRouterModel, forKey: "use.openRouterModel")
+                self.defaults.set(newPayload.codexModel, forKey: "use.codexModel")
+                self.defaults.set(newPayload.claudeModel, forKey: "use.claudeModel")
                 self.defaults.set(newPayload.customModel, forKey: "use.customModel")
                 self.defaults.set(newPayload.customEndpointURLString, forKey: "use.customEndpointURL")
                 self.defaults.set(newPayload.openRouterRouting.rawValue, forKey: "use.openRouterRouting")
@@ -546,6 +565,13 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow = win
     }
 
+    private func subscriptionModel(_ cli: SubscriptionCLI) -> String {
+        if let model = defaults.string(forKey: "use.\(cli.rawValue)Model"), cli.models.contains(model) {
+            return model
+        }
+        return cli.models[0]
+    }
+
     private func loadConfiguration() -> EngineConfiguration {
         let env = ProcessInfo.processInfo.environment
         let savedProvider = defaults.string(forKey: "use.provider").flatMap(ProviderPreset.init(rawValue:))
@@ -565,6 +591,10 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
         let endpointURL: URL
 
         switch provider {
+        case .codex, .claude:
+            apiKey = ""
+            model = subscriptionModel(provider == .codex ? .codex : .claude)
+            endpointURL = provider.defaultEndpointURL
         case .cerebras:
             let saved = defaults.string(forKey: "use.cerebrasApiKey") ?? ""
             apiKey = saved.isEmpty ? (env["CEREBRAS_API_KEY"] ?? "") : saved
@@ -599,6 +629,7 @@ final class UseAppDelegate: NSObject, NSApplicationDelegate {
             openRouterRouting: orRouting,
             openRouterCustomProvider: orCustomProv
         )
+        if provider.subscription != nil { return result }
         result.automaticRouting = defaults.object(forKey: "use.automaticRouting") as? Bool ?? true
         result.lookahead = defaults.object(forKey: "use.lookahead") as? Bool ?? true
         result.clefReflexEnabled = defaults.object(forKey: "use.clefReflexEnabled") as? Bool ?? true

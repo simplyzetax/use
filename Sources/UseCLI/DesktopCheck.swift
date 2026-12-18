@@ -12,8 +12,9 @@ final class DesktopCheck: NSObject {
         let goal: String
         let buttons: [String]
         let target: Int
+        let chooseLowerDuplicate: Bool?
     }
-    enum Failure: Error { case documentUnavailable, invalidDataset, missingAccessibility, fixtureUnavailable, wrongResult(Int), rejected(Int) }
+    enum Failure: Error { case documentUnavailable, invalidDataset, missingAccessibility, fixtureUnavailable(Int), wrongResult(Int), rejected(Int) }
 
     private static let page = URL(string: "https://fixture.example/overview?q=demo")!
     private let steps: [Step]
@@ -61,10 +62,14 @@ final class DesktopCheck: NSObject {
         window = NSWindow(contentRect: NSRect(x: 60, y: 80, width: 286, height: 226),
                           styleMask: [.titled], backing: .buffered, defer: false)
         render()
-        window.makeKeyAndOrderFront(nil)
-        app.activate()
+        // An early activation can be lost before AppKit finishes launching.
+        // Present once and keep the button target alive under release optimization.
+        DispatchQueue.main.async { [self] in
+            window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { exit(2) }
-        app.run()
+        withExtendedLifetime(self) { app.run() }
     }
 
     func run(path: String) async throws {
@@ -80,7 +85,7 @@ final class DesktopCheck: NSObject {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             var root: UIElementNode?
             repeat {
-                guard child.isRunning else { throw Failure.fixtureUnavailable }
+                guard child.isRunning else { throw Failure.fixtureUnavailable(i) }
                 if let app = NSRunningApplication(processIdentifier: pid), app.isActive {
                     let snapshot = graph.captureSnapshot(for: app)
                     if snapshot.windowTitle == "Wrong selection" { throw Failure.wrongResult(i) }
@@ -89,14 +94,35 @@ final class DesktopCheck: NSObject {
                 if root != nil { break }
                 try await Task.sleep(for: .milliseconds(40))
             } while ContinuousClock.now < deadline
-            guard let root else { throw Failure.fixtureUnavailable }
+            guard let root else { throw Failure.fixtureUnavailable(i) }
             if i == steps.count { break }
             let action = LocalIntent.command(steps[i].goal, installed: { _ in false }, uniqueControl: {
                 let nodes = root.matches($0)
                 return nodes.count == 1 && nodes[0].isInteractiveRole && nodes[0].frame?.isEmpty == false
             })
-            guard case let .local(.press(label)) = action, let node = root.matches(label).first,
-                  child.isRunning, graph.liveNode(node.id, pid: pid, focus: false, expected: node) != nil
+            let node: UIElementNode
+            if steps[i].chooseLowerDuplicate == true {
+                // A plain label must be rejected. Simulate a correction specifying
+                // the lower of two controls, then revalidate its actual live ID.
+                let label = steps[i].buttons[steps[i].target]
+                let duplicates = root.matches(label)
+                guard action == nil, duplicates.count == 2, let bounds = root.frame,
+                      let lower = duplicates.max(by: { ($0.frame?.midY ?? 0) < ($1.frame?.midY ?? 0) })
+                else { throw Failure.rejected(i) }
+                let rect = CGRect(origin: .zero, size: bounds.size)
+                let region = DisplayRegion(displayID: 1, desktopBounds: bounds, pictureRect: rect,
+                                           isPrimaryView: true, isMouseDisplay: true)
+                let transform = CoordinateTransform(pictureSize: bounds.size, regions: [region], primaryRegion: region)
+                guard let hint = root.disambiguation(for: label, transform: transform),
+                      duplicates.allSatisfy({ hint.contains("#\($0.id) ") }),
+                      let selected = root.matches("#\(lower.id)").first else { throw Failure.rejected(i) }
+                node = selected
+            } else {
+                guard case let .local(.press(label)) = action, let selected = root.matches(label).first
+                else { throw Failure.rejected(i) }
+                node = selected
+            }
+            guard child.isRunning, graph.liveNode(node.id, pid: pid, focus: false, expected: node) != nil
             else { throw Failure.rejected(i) }
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -104,7 +130,7 @@ final class DesktopCheck: NSObject {
         let wrong = NavigationTarget(URL(string: "https://fixture.example/overview?q=other")!)!
         repeat {
             guard child.isRunning, let app = NSRunningApplication(processIdentifier: pid), app.isActive else {
-                throw Failure.fixtureUnavailable
+                throw Failure.fixtureUnavailable(steps.count)
             }
             if await graph.hasDestination(expected, in: app) {
                 guard await !graph.hasDestination(wrong, in: app) else { throw Failure.documentUnavailable }

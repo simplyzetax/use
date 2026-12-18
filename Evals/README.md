@@ -43,3 +43,45 @@ Use the comparison script for saved live TSVs. It rejects missing or duplicate t
 ```sh
 scripts/compare-evals.py Evals/workflows.json --before before/*.tsv --after after/*.tsv
 ```
+
+## Subscription and realtime checks
+
+All examples below use the built `.build/release/use-cli`. Only the app's normal desktop mode dispatches model commands. The workflow runner simulates them in memory. An explicit `--cli` uses one signed-in CLI, a fresh process per turn, high reasoning effort and the current generated screenshot. This consumes plan limits. The CLI mode never falls back to an HTTP provider. Keep private datasets out of these commands.
+
+```sh
+.build/release/use-cli workflows Evals/holdout.json --cli codex
+.build/release/use-cli workflows Evals/holdout.json --cli claude
+.build/release/use-cli workflows Evals/transfer.json --cli codex gpt-6.2-sol
+.build/release/use-cli workflows Evals/transfer.json --cli claude sonnet
+.build/release/use-cli harness-review demo
+.build/release/use-cli harness-review demo --with codex
+```
+
+For a real trace, substitute its JSON path for `demo`. Without `--with`, the command prints only the locally generated prompt. The model sees at most 16 turns of selected signals, such as action families, timing, interruption and failure categories. The original task, raw commands, screenshots and assistant notes are excluded. Check the preview before sending. Treat the critique as a hypothesis and add the smallest synthetic regression that can confirm it.
+
+### Realtime
+
+`realtime-check --self-test` tests the judge offline. `realtime-check --fixtures NEW_DIRECTORY` writes synthetic JPEGs and a JSON manifest for image-only runs. Send only `image` and `prompt` to an image model. Compare its answer with `expected` locally. Add new examples to `Scenario` in [RealtimeCheck.swift](../Sources/UseCLI/RealtimeCheck.swift).
+
+Live commands below open **billable** [OpenRouter Realtime](https://openrouter.ai/docs/guides/overview/multimodal/realtime) sessions with `OPENROUTER_API_KEY`. Append `--saved-key` to opt into Use's stored key. Each invocation has a 22-second socket deadline and no automatic retry. There is no monetary cap built into this command. HTTP errors before the session opens are availability failures, not scored model answers.
+
+```sh
+.build/release/use-cli realtime-check google/gemini-live-1 invoice
+.build/release/use-cli realtime-check google/gemini-live-duplex-1 correction
+.build/release/use-cli realtime-check openai/gpt-realtime-2.1 shortcut
+.build/release/use-cli realtime-check openai/gpt-live-1.2 correction
+```
+
+The first three accept `invoice`, `correction` and `shortcut`. macOS generates the speech locally. The model must return one code for the synthetic picture. The judge waits for completion of the matching response and discards cancelled calls. The GPT-Live probe only tests a spoken color correction and needs access to its native protocol. No microphone, real screen, audio playback or desktop actions are involved.
+
+## Interactive audit in Use
+
+Open [Use-Labor.html](Use-Labor.html) locally in a separate browser window. Keep only the test page visible. Select Codex in Use, choose the model, start a new conversation and paste [the German audit prompt](Astra-Harness-Prompt.txt), including its leading `/page `. This uses the real desktop executor and shares screen observations with the chosen provider. Double Escape stops the run. The page has no external dependencies, network requests or persistent state. Reload it for a fresh run.
+
+Check the event log against the report. The intended results are invoice 103 with a total of 94,60 €, details for Projekt Süd only, previews of März-17 and April-17 in that order, and November with code 343. A simulated release event is a failure. The first invoice selection reorders the buttons. The result appears after 1.8 seconds. A slow model may miss the loading indicator. The event log records selections and completions independently. It cannot prove which targeting method the agent used. Use **Steps…** to check the actual commands.
+
+### Isolated WebKit tests
+
+Run from the repository root on macOS with Accessibility permission for the test process. `use-cli ax-page-check` starts a disposable WebKit window with a synthetic sidebar and overlapping out-of-view controls. It checks group names, live target visibility before and after scrolling, and the absence of the sidebar marker. This offline check is included in `scripts/evaluate.sh --desktop`.
+
+`use-cli ax-page-check --cli codex` or `--cli claude` uses subscription limits to exercise up to 25 turns. Only use these commands with reviewed copies of the lab HTML and prompt. The helper supplies snapshots from its own WKWebView and emulates actions with a fixed set of DOM operations. It never uses the global mouse or keyboard. The judge checks the order and exact contents of the event log. It accepts one selection of invoice 103, or two if the model performed the optional repeat. Extra entries, incorrect targets, unexpected amounts and out-of-order previews fail. A passing run ends with the November code 343. Focus behavior, OS interactions, timing and native browser layouts can differ in the installed app. A successful simulation does not establish that the written report is accurate.

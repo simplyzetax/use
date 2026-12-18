@@ -16,6 +16,21 @@ struct UseCLI {
         }
 
         switch cmd {
+        case "realtime-check":
+            do { if try await !RealtimeCheck.run(Array(args.dropFirst())) { exit(1) } }
+            catch { print("Realtime check failed: \(error)"); exit(1) }
+
+        case "harness-review":
+            do {
+                guard args.count == 2 || (args.count == 4 && args[2] == "--with" && SubscriptionCLI(rawValue: args[3]) != nil)
+                else { printUsage(); exit(2) }
+                let report = args[1] == "demo" ? HarnessReview.example :
+                    try HarnessReview(file: URL(fileURLWithPath: args[1]))
+                if args.count == 4, let reviewer = SubscriptionCLI(rawValue: args[3]) {
+                    print(try await reviewer.review(report))
+                } else { print(report.prompt) }
+            } catch { print(error.localizedDescription); exit(1) }
+
         case "workflows":
             do { if try await !WorkflowCheck.run(Array(args.dropFirst())) { exit(1) } }
             catch { print("Workflow check failed: \(error)"); exit(1) }
@@ -27,6 +42,15 @@ struct UseCLI {
         case "model-check":
             do { try await ModelCheck.run(Array(args.dropFirst())) }
             catch { fputs("Model check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+
+        case "ax-page-check", "ax-page-fixture":
+            do {
+                if cmd == "ax-page-fixture" { try PageCheck.serve(simulate: args.last == "--simulate") }
+                else if args.count == 3, args[1] == "--cli", let provider = ProviderPreset(rawValue: args[2]) {
+                    try await LabRun.run(provider: provider)
+                } else if args.count != 1 { printUsage(); exit(2) }
+                else { try await PageCheck.run() }
+            } catch { print("Page check failed: \(error)"); exit(1) }
 
         case "ax-check", "ax-fixture":
             let path = args.dropFirst().first ?? "Evals/desktop.json"
@@ -113,9 +137,13 @@ struct UseCLI {
         use-cli — Headless verification tool for Use (Skydive-class macOS agent)
 
         Commands:
-          workflows FILE [--model MODEL [--saved-key]]  Scripted or billable multi-turn benchmark
+          realtime-check --self-test | --fixtures NEW_DIRECTORY  Offline judge or synthetic JPEGs
+          realtime-check MODEL invoice|correction|shortcut [--saved-key]   Billable synthetic audio test
+          harness-review demo|TRACE.json [--with codex|claude]   Preview locally or request a CLI critique
+          workflows FILE [--model MODEL [--saved-key] | --cli codex|claude [MODEL]]  Scripted or billable multi-turn benchmark
           ocr-check                   Score Vision OCR on generated screens
           model-check COUNT MODEL...  Compare first clicks on generated screens via OpenRouter (billable, 1–50 cases per model)
+          ax-page-check [--cli codex|claude]   Synthetic WebKit checks, optional subscription simulation
           ax-check [file.json]        Test local commands against a temporary native window
           replay [trace-folder]       Check streaming consistency offline on local traces
           benchmark [trace-folder]    Summarize local timings by model without network calls
