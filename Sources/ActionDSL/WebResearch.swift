@@ -34,9 +34,23 @@ public struct ResearchScope {
     private var queries = Set<String>()
     public init() {}
 
+    public enum Refusal: Equatable, Sendable {
+        case limit, duplicate, sensitive, unclear
+
+        public var message: String {
+            switch self {
+            case .limit: "The three-search limit for this task has been reached."
+            case .duplicate: "This query has already been submitted during this task."
+            case .sensitive: "The request or conversation may contain private information or a restriction on web access."
+            case .unclear: "Use could not confirm a public search. For a web lookup, enter /web followed by the public search terms."
+            }
+        }
+    }
+
+    public private(set) var refusal: Refusal?
     public private(set) var restricted = false
     public mutating func lookupFailed() { restricted = true }
-    public mutating func userSteered() { restricted = false }
+    public mutating func userSteered() { restricted = false; refusal = nil }
     public func permits(_ action: DesktopAction) -> Bool {
         guard restricted else { return true }
         switch action {
@@ -65,15 +79,53 @@ public struct ResearchScope {
         return result
     }
 
+    /// A benchmark search can be unambiguous without the word "web". Unlike
+    /// explicit research, this route cannot expand a query using prior turns,
+    /// saved facts, a screen selection or even a substring of the search.
+    private static func benchmarkTopic(_ request: String, matching query: String) -> String? {
+        let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
+        let prefix = #"^\s*(?:(?:bitte\s+)?such(?:e)?(?:\s+(?:bitte|mal)){0,2}(?:\s+nach)?|(?:please\s+)?search(?:\s+for)?)\s+"#
+        guard request.count <= 450, !request.contains(where: \.isNewline),
+              let start = request.range(of: prefix, options: options) else { return nil }
+        let topic = request[start.upperBound...].trimmingCharacters(in: .whitespaces)
+        let metric = #"\b(?:benchmarks?|latenz(?:en)?|latency|durchsatz|throughput|tokens?\s*(?:per\s+second|pro\s+sekunde|/\s*s))\b"#
+        let localMarkers = [
+            #"\b(mein\w*|unser\w*|my|our|hier|here|diese\w*|this|that|intern\w*|local\w*|privat\w*|kund\w*)\b"#,
+            #"\b(notes?|notiz\w*|mails?|inbox|postfach|slack|teams|nachricht\w*|messages?|chat\w*|outlook|gmail)\b"#,
+            #"\b(finder|spotlight|datei\w*|files?|dokument\w*|documents?|ordner\w*|folders?|downloads?|desktop|icloud)\b"#,
+            #"\b(verlauf|history|clipboard|zwischenablage|screen|bildschirm|fenster|window|app|workspace|repo|repository|logs?|tickets?)\b"#,
+            #"\b(kalender|calendar|kontakte?|contacts?|zugangsdaten|credentials?|geheim\w*|auf dem mac|on my mac)\b"#,
+        ]
+        guard topic.range(of: metric, options: options) != nil,
+              !localMarkers.contains(where: { topic.range(of: $0, options: options) != nil }),
+              topic.range(of: piiMemoryLine, options: options) == nil,
+              topic.count <= 400, !topic.contains(".."),
+              topic.allSatisfy({ $0.isLetter || $0.isNumber || $0.isWhitespace || "-–_.+/,?".contains($0) })
+        else { return nil }
+        func normalized(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+        guard normalized(topic) == normalized(query) else { return nil }
+        return topic
+    }
+
     public mutating func approvedQuery(_ query: String, requests: [String], memoryFacts: [String] = []) -> String? {
         restricted = true
-        guard queries.count < 3, (2...400).contains(query.count),
-              !query.contains(where: \.isNewline), !query.contains("@") else { return nil }
+        guard queries.count < 3 else { refusal = .limit; return nil }
+        guard (2...400).contains(query.count),
+              !query.contains(where: \.isNewline), !query.contains("@") else { refusal = .sensitive; return nil }
         let blocked = #"\b(nicht|kein\w*|ohne|offline|lokal\w*|no|never|not|without|don't|don’t|private?|confidential|vertraulich\w*|passwort|password|token|api[ -]?key)\b"#
         let intent = #"\b(recherchier\w*|recherche|websuche|internetsuche|googl(e|en)|online|im (web|internet|netz)|web search|research|search the (web|internet)|on the web|look up)\b"#
         let possessive = #"\b(mein\w*|my)\b"#
         let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
-        guard !requests.contains(where: { $0.range(of: blocked, options: options) != nil }) else { return nil }
+        guard !requests.contains(where: { $0.range(of: blocked, options: options) != nil }) else {
+            refusal = .sensitive
+            return nil
+        }
+        refusal = .unclear
+        if let latest = requests.last, let topic = Self.benchmarkTopic(latest, matching: query) {
+            return accept(topic)
+        }
         func words(_ text: String) -> [String] {
             text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         }
@@ -127,7 +179,9 @@ public struct ResearchScope {
     }
 
     private mutating func accept(_ query: String) -> String? {
-        guard queries.insert(query.lowercased()).inserted else { return nil }
+        let key = query.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard queries.insert(key).inserted else { refusal = .duplicate; return nil }
+        refusal = nil
         restricted = false
         return query
     }

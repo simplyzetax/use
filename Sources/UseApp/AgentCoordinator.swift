@@ -1907,7 +1907,7 @@ public final class AgentCoordinator {
                 requests: conversation.userMessages + [activeGoal] + sessionSteeringHistory,
                 memoryFacts: memoryFacts
             ) else {
-                runtime.failure = "Research refused. Only use an exact public search phrase from an explicit web request, once per query. Do not retry via browser."
+                runtime.failure = (researchScope.refusal ?? .unclear).message
                 runtime.detail = runtime.failure
                 return .continued(mutatedOS: false)
             }
