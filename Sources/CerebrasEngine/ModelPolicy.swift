@@ -12,12 +12,14 @@ public struct ModelProfile: Sendable {
     let choice: Bool
     let efforts: [String]
     let mandatory: Bool
+    var parallel = false
 
     static func known(_ name: String) -> Self? {
         let id = name.lowercased().split(separator: ":").first.map(String.init) ?? name
         switch id {
         case "deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1017":
-            return Self(tools: true, choice: true, efforts: ["none","low","high","max"], mandatory: false)
+            return Self(tools: true, choice: true, efforts: ["none","low","high","max"], mandatory: false,
+                        parallel: id == "deepseek/deepseek-v4.1-flash-1214")
         case "meta/muse-ember-1.1", "thinkingmachines/inkling-2-small":
             return Self(tools: true, choice: true, efforts: ["minimal","low","medium","high"], mandatory: true)
         case "anthropic/claude-haiku-5.5":
@@ -53,7 +55,8 @@ public actor ModelCatalog {
             let reasoning = item["reasoning"] as? [String:Any]
             profiles[name] = ModelProfile(tools: params.contains("tools"), choice: params.contains("tool_choice"),
                 efforts: reasoning?["supported_efforts"] as? [String] ?? [],
-                mandatory: reasoning?["mandatory"] as? Bool ?? false)
+                mandatory: reasoning?["mandatory"] as? Bool ?? false,
+                parallel: params.contains("parallel_tool_calls"))
         }
     }
     public func resolved(_ configuration: EngineConfiguration) -> EngineConfiguration {

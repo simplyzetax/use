@@ -109,7 +109,7 @@ public struct ResearchScope {
         return topic
     }
 
-    public mutating func approvedQuery(_ query: String, requests: [String], memoryFacts: [String] = []) -> String? {
+    public mutating func approvedQuery(_ query: String, requests: [String], memoryFacts: [String] = [], latestOnly: Bool = false) -> String? {
         restricted = true
         guard queries.count < 3 else { refusal = .limit; return nil }
         guard (2...400).contains(query.count),
@@ -129,7 +129,7 @@ public struct ResearchScope {
         func words(_ text: String) -> [String] {
             text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         }
-        for request in requests.reversed() {
+        for request in requests.suffix(latestOnly ? 1 : requests.count).reversed() {
             if query.contains("://") {
                 let links = query.split(whereSeparator: \.isWhitespace).filter { $0.contains("://") }
                 guard request.contains(query), links.allSatisfy({ token in

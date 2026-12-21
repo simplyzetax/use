@@ -187,3 +187,22 @@ final class BackgroundResearch {
         }
     }
 }
+
+extension BackgroundResearch {
+    /// Each child owns its own nonpersistent reader. No shared card state,
+    /// cookies from the user's browser, or additional summarization requests.
+    static func readPublic(_ operation: ReadCall.Operation) async throws -> String {
+        switch operation {
+        case .search(let query):
+            let search = try await Reader().read(ResearchURL.search(query))
+            let links = search.links.compactMap(ResearchURL.result).prefix(3)
+            guard !links.isEmpty else { return "" }
+            let sources = links.map(\.absoluteString).joined(separator: "\n")
+            return "Search results, not verified page contents:\n\(sources)\n\(search.text)"
+        case .page(let url):
+            let page = try await Reader().read(url)
+            return "Source: \(page.url.absoluteString)\n\(page.text)"
+        default: return ""
+        }
+    }
+}

@@ -27,6 +27,14 @@ Use keeps a short change history for the current page task. It summarizes up to 
 
 Page mode permits a limited set of controls, clicks, scrolling at explicit coordinates, and editing inside a focused field. Model-directed searches, launching apps, menu commands, file access and general shortcuts are disabled. The page can still react to clicks, so only use trusted pages and supervise the run. Without the prefix, regular desktop sessions can still include the surrounding desktop and native controls.
 
+### Parallel reads
+
+Use automatically offers up to five independent reads in one turn on compatible OpenRouter vision models. The model can combine accessibility inspection (`inspect_ui`), text recognition (`ocr`), requested notes (`read_memory`), public searches (`web_search`) and public HTTPS pages (`read_page`). The session view shows each operation's status and duration. A slow read can hold up the next turn.
+
+Screen reads share one observation. In `/page` mode only page inspection and OCR are available as read tools. A note read requires a matching request such as “Use my preferences” or “Read memory.md”. Public queries must come from the current request. Page URLs must appear in it verbatim, without credentials, query strings or fragments. Searches and pages share the three-lookup limit with regular research. Results go to the selected model.
+
+Use waits for the full plan before acting. A mixed batch of reads and desktop actions is rejected. Clicks, typing and other actions stay in a single ordered `desktop_actions` call. A provider that rejects the extra tools can fall back to desktop-only calls. Codex and Claude subscriptions keep their existing command protocol.
+
 ### File Autofill
 
 Choose up to 250 regular files. Enter an example for the first file without its extension, or choose **Show in Finder**, rename the highlighted file there and return to Use. Use checks that the original file was renamed in the same folder and leaves that example alone. Example recognition supports repeated source names, dates, known invoice fields and a trailing 01.

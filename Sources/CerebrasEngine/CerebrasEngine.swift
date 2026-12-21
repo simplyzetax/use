@@ -161,6 +161,10 @@ public struct EngineConfiguration: Sendable {
         return capabilities?.resolve(requested) ?? requested.rawValue
     }
 
+    public var supportsParallelReads: Bool {
+        usesNativeDesktopTool && capabilities?.tools == true && capabilities?.parallel == true
+    }
+
     public var usesNativeDesktopTool: Bool {
         if provider.subscription != nil { return false }
         switch desktopProtocol {
@@ -217,6 +221,8 @@ public struct TurnStreamResult: Sendable {
     public var imageMode = "full"
     public var providerName: String?
     public var harnessFeedback: String?
+    public var readCalls: [ReadCall] = []
+    public var readResults: [ReadResult] = []
 }
 
 public enum EngineError: Error, LocalizedError {
@@ -290,6 +296,8 @@ public struct PromptCapabilities: Equatable, Sendable {
 }
 
 public enum SystemPromptBuilder {
+    static let desktopInstruction = "Always invoke the `desktop_actions` tool with `{\"commands\": [\"...\"]}` containing 1–5 deterministic plain-text action lines. NEVER stop after thinking without calling `desktop_actions` (use `done \"...\"` when finished)."
+
     public static func build(
         pictureSize: CGSize,
         cursorSpeed: CursorSpeed,
@@ -300,7 +308,7 @@ public enum SystemPromptBuilder {
         capabilities: PromptCapabilities = PromptCapabilities()
     ) -> String {
         let outputFormatLine = subscription ? SubscriptionTurn.instructions : usesNativeDesktopTool
-            ? "Always invoke the `desktop_actions` tool with `{\"commands\": [\"...\"]}` containing 1–5 deterministic plain-text action lines. NEVER stop after thinking without calling `desktop_actions` (use `done \"...\"` when finished)."
+            ? desktopInstruction
             : "Emit ONLY plain-text action lines (one command per line). NEVER wrap commands in XML, HTML, JSON, markdown fences, or tags."
 
         var commandLines: [String] = [
@@ -564,8 +572,20 @@ public final class CerebrasEngine: @unchecked Sendable {
         memoryPreamble: String,
         capabilities: PromptCapabilities? = nil
     ) -> Bool {
-        let (needsRollover, currentCaps) = lock.withLock {
-            (turnCountInWindow >= configuration.maxTurnsPerWindow, activeCapabilities)
+        // Preserve the last complete read exchange until the model has seen its results.
+        let (needsRollover, currentCaps, exchange) = lock.withLock {
+            var exchange = [[String: Any]]()
+            if turnCountInWindow >= configuration.maxTurnsPerWindow,
+               let index = messages.lastIndex(where: { $0["role"] as? String == "assistant" }),
+               let calls = messages[index]["tool_calls"] as? [[String: Any]],
+               calls.count == messages.count - index - 1,
+               calls.contains(where: { call in
+                   guard let name = (call["function"] as? [String: Any])?["name"] as? String else { return false }
+                   return ReadTool(rawValue: name) != nil
+               }) {
+                exchange = Array(messages[index...])
+            }
+            return (turnCountInWindow >= configuration.maxTurnsPerWindow, activeCapabilities, exchange)
         }
         guard needsRollover else { return false }
 
@@ -588,10 +608,11 @@ public final class CerebrasEngine: @unchecked Sendable {
             "role": "user",
             "content": parts.joined(separator: "\n"),
         ])
-        messages.append([
-            "role": "assistant",
-            "content": "Understood, continuing with the latest screen state.",
-        ])
+        if exchange.isEmpty {
+            messages.append(["role": "assistant", "content": "Understood, continuing with the latest screen state."])
+        } else {
+            messages.append(contentsOf: exchange)
+        }
         lock.unlock()
         return true
     }
@@ -637,7 +658,8 @@ public final class CerebrasEngine: @unchecked Sendable {
         messages payloadMessages: [[String: Any]],
         cacheKey: String,
         reasoningEffort: ReasoningEffort,
-        includeDesktopTool: Bool = false
+        includeDesktopTool: Bool = false,
+        readTools: Set<ReadTool> = []
     ) throws -> URLRequest {
         let modelName = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? configuration.provider.defaultModel
@@ -653,7 +675,21 @@ public final class CerebrasEngine: @unchecked Sendable {
 
         let attachDesktopTool = includeDesktopTool && configuration.usesNativeDesktopTool
         if attachDesktopTool {
-            body["tools"] = Self.desktopActionsToolSchema()
+            let parallel = configuration.supportsParallelReads && !readTools.isEmpty
+            var tools = Self.desktopActionsToolSchema()
+            if parallel {
+                tools += ReadTool.allCases.filter(readTools.contains).map(\.schema)
+                body["parallel_tool_calls"] = true
+                // Keep the stored prompt unchanged for recovery and desktop-only turns.
+                var requestMessages = payloadMessages
+                if requestMessages.first?["role"] as? String == "system",
+                   let prompt = requestMessages.first?["content"] as? String {
+                    requestMessages[0]["content"] = prompt.replacingOccurrences(
+                        of: SystemPromptBuilder.desktopInstruction, with: ParallelReads.instructions)
+                }
+                body["messages"] = requestMessages
+            }
+            body["tools"] = tools
         }
 
         switch configuration.provider {
@@ -738,6 +774,7 @@ public final class CerebrasEngine: @unchecked Sendable {
         compareMotion: Bool = false,
         controlsOnly: Bool = false,
         missedClick: CGPoint? = nil,
+        readTools: Set<ReadTool> = [],
         onTokenChunk: @escaping @Sendable (String) -> Void,
         onReasoningChunk: (@Sendable (String) -> Void)? = nil
     ) async throws -> TurnStreamResult {
@@ -790,11 +827,12 @@ public final class CerebrasEngine: @unchecked Sendable {
             imageMode = nextVisual.append(frame, observation: observationText, to: &payloadMessages, compareMotion: compareMotion, missedClick: missedClick)
         }
 
+        let enabledReads: Set<ReadTool> = configuration.supportsParallelReads && !controlsOnly && !compareMotion ? readTools : []
         let request = try buildRequest(
             messages: payloadMessages,
             cacheKey: cacheKey,
             reasoningEffort: reasoningEffort,
-            includeDesktopTool: configuration.usesNativeDesktopTool
+            includeDesktopTool: configuration.usesNativeDesktopTool, readTools: enabledReads
         )
 
         let tRequestStart = ProcessInfo.processInfo.systemUptime
@@ -833,6 +871,9 @@ public final class CerebrasEngine: @unchecked Sendable {
         var toolCallNames: [Int: String] = [:]
         var toolCallArgs: [Int: String] = [:]
         var incremental = NativeCommandStream()
+        var completed = false
+        var truncated = false
+        var readCalls: [ReadCall] = []
         let native = configuration.usesNativeDesktopTool
 
         for try await rawLine in bytes.lines {
@@ -840,11 +881,31 @@ public final class CerebrasEngine: @unchecked Sendable {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("data:") else { continue }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
+            if payload == "[DONE]" { completed = true; break }
             guard let jsonData = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
-            else { continue }
+            else {
+                if !enabledReads.isEmpty && !payload.isEmpty { throw EngineError.malformedStream("Invalid stream event") }
+                continue
+            }
 
+            if !enabledReads.isEmpty {
+                if let choices = obj["choices"] as? [[String:Any]] {
+                    guard choices.count <= 1 else { throw EngineError.malformedStream("Multiple response choices") }
+                    for key in ["delta", "message"] {
+                        if let part = choices.first?[key] as? [String:Any], let calls = part["tool_calls"], !(calls is NSNull) {
+                            guard let batch = calls as? [[String:Any]], batch.count <= ParallelReads.limit,
+                                  key != "message" || (toolCallNames.isEmpty && choices.first?["delta"] == nil)
+                            else { throw EngineError.malformedStream("Conflicting tool streams") }
+                        }
+                    }
+                }
+                if obj["error"] != nil { throw EngineError.malformedStream("Provider stream failed") }
+                if let finish = (obj["choices"] as? [[String:Any]])?.first?["finish_reason"] as? String {
+                    completed = true
+                    truncated = truncated || !["stop","tool_calls"].contains(finish)
+                }
+            }
             if let provider = obj["provider"] as? String { upstream = provider }
             // Parse usage block (including Cerebras cached_tokens!)
             if let usage = obj["usage"] as? [String: Any] {
@@ -873,8 +934,17 @@ public final class CerebrasEngine: @unchecked Sendable {
                     if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
                         if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
                         for tc in toolCalls {
+                            if !enabledReads.isEmpty, toolCalls.count > 1, tc["index"] as? Int == nil {
+                                throw EngineError.malformedStream("Missing tool index")
+                            }
                             let idx = tc["index"] as? Int ?? 0
+                            if !enabledReads.isEmpty, !(0..<ParallelReads.limit).contains(idx) {
+                                throw EngineError.malformedStream("Unexpected tool index")
+                            }
                             if let id = tc["id"] as? String, !id.isEmpty {
+                                if !enabledReads.isEmpty, let old = toolCallIDs[idx], old != id {
+                                    throw EngineError.malformedStream("Conflicting tool IDs")
+                                }
                                 toolCallIDs[idx] = id
                             }
                             if let fn = tc["function"] as? [String: Any] {
@@ -883,7 +953,9 @@ public final class CerebrasEngine: @unchecked Sendable {
                                 }
                                 if let a = fn["arguments"] as? String, !a.isEmpty {
                                     toolCallArgs[idx, default: ""] += a
-                                    if native && idx == 0 && toolCallNames[idx] == "desktop_actions" {
+                                    // A later tool may invalidate a parallel plan. Never emit
+                                    // a cursor preview or command before validating that turn.
+                                    if native && enabledReads.isEmpty && idx == 0 && toolCallNames[idx] == "desktop_actions" {
                                         for command in incremental.feed(a) {
                                             onTokenChunk(command + "\n")
                                         }
@@ -912,6 +984,38 @@ public final class CerebrasEngine: @unchecked Sendable {
             }
         }
 
+        if !enabledReads.isEmpty {
+            guard completed, !truncated else { throw EngineError.malformedStream("Incomplete tool stream") }
+            let indices = Array(0..<toolCallNames.count)
+            guard indices.count <= ParallelReads.limit, toolCallNames.keys.sorted() == indices,
+                  toolCallIDs.keys.sorted() == indices, toolCallArgs.keys.sorted() == indices,
+                  Set(toolCallIDs.values).count == indices.count,
+                  toolCallNames.values.allSatisfy({ name in
+                      (1...64).contains(name.utf8.count) && name.allSatisfy {
+                          $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-")
+                      }
+                  }),
+                  toolCallIDs.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 256 && !$0.contains(where: \.isWhitespace) })
+            else { throw EngineError.malformedStream("Invalid tool batch identifiers") }
+
+            if !indices.isEmpty && (indices.count > 1 || toolCallNames[0] != "desktop_actions") {
+                let mixed = toolCallNames.values.contains("desktop_actions")
+                readCalls = indices.map { index in
+                    let name = toolCallNames[index]!, id = toolCallIDs[index]!
+                    if mixed {
+                        return ReadCall(id: id, name: name, operation: .blocked(
+                            "Nothing executed. Use a single ordered desktop_actions call in a separate turn."))
+                    }
+                    return ReadCall.parse(id: id, name: name, arguments: toolCallArgs[index]!, allowed: enabledReads)
+                }
+                fullText = readCalls.map { ReadTool(rawValue: $0.name)?.rawValue ?? "Rejected tool" }.joined(separator: ", ")
+            } else if let raw = toolCallArgs[0] {
+                guard let payload = try? JSONDecoder().decode([String:[String]].self, from: Data(raw.utf8)),
+                      payload.count == 1, let commands = payload["commands"], (1...5).contains(commands.count),
+                      commands.allSatisfy({ NativeCommandStream.command($0)?.isEmpty == false })
+                else { throw EngineError.malformedStream("Invalid ordered desktop program") }
+            }
+        }
         if native && toolCallNames.isEmpty {
             // Some providers occasionally fall back to a plain target. Only
             // recover a single complete coordinate command, never arbitrary prose.
@@ -925,7 +1029,7 @@ public final class CerebrasEngine: @unchecked Sendable {
         // Translate structured tool_calls into plain DSL lines (primary path for Cerebras Inkling `desktop_actions`!)
         var assistantToolCallsForHistory: [[String: Any]] = []
         if !toolCallNames.isEmpty {
-            if native {
+            if native && readCalls.isEmpty {
                 for (idx, name) in toolCallNames {
                     guard name == "desktop_actions", let args = toolCallArgs[idx],
                           let obj = try? JSONSerialization.jsonObject(with: Data(args.utf8)) as? [String: Any],
@@ -936,7 +1040,7 @@ public final class CerebrasEngine: @unchecked Sendable {
                 }
             }
             let lines = Self.convertStructuredToolCallsToDSL(names: toolCallNames, args: toolCallArgs)
-            if native || fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if readCalls.isEmpty && (native || fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 // A truncated first call must never replay the already committed prefix.
                 guard lines.starts(with: incremental.emitted) else { throw EngineError.malformedStream("Incomplete desktop program") }
                 fullText = lines.joined(separator: "\n")
@@ -1002,12 +1106,12 @@ public final class CerebrasEngine: @unchecked Sendable {
             promptTokens: promptTokens,
             cachedTokens: cachedTokens,
             completionTokens: effectiveCompletionTokens,
-            requestBytes: request.httpBody?.count ?? 0, billedUSD: cost, imageMode: imageMode, providerName: upstream
+            requestBytes: request.httpBody?.count ?? 0, billedUSD: cost, imageMode: imageMode, providerName: upstream, readCalls: readCalls
         )
     }
 
     /// Called only after the consumer has finished executing (or rejected) a burst.
-    public func completeToolTurn(events: [RecordedActionEvent], note: String?) {
+    public func completeToolTurn(events: [RecordedActionEvent], note: String?, reads: [ReadResult] = []) {
         lock.withLock {
             guard configuration.provider.subscription != nil || !pendingCalls.isEmpty else { return }
             if !pendingCalls.isEmpty {
@@ -1031,7 +1135,13 @@ public final class CerebrasEngine: @unchecked Sendable {
             }
             for call in pendingCalls {
                 if let id = call["id"] as? String {
-                    messages.append(["role": "tool", "tool_call_id": id, "content": String(report.prefix(3800))])
+                    let content: String
+                    if !reads.isEmpty {
+                        content = reads.first { $0.call.id == id }?.report ?? "No result. This call was not executed."
+                    } else {
+                        content = report
+                    }
+                    messages.append(["role": "tool", "tool_call_id": id, "content": String(content.prefix(3800))])
                 }
             }
             pendingCalls = []

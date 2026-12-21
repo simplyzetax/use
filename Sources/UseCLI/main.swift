@@ -39,6 +39,11 @@ struct UseCLI {
             do { if try await !ModelCheck.checkOCR() { exit(1) } }
             catch { print("OCR check failed: \(error)"); exit(1) }
 
+        case "parallel-check":
+            do { if try await !ModelCheck.parallelCheck(Array(args.dropFirst())) { exit(1) } }
+            catch EngineError.httpError(_, let code, _) { print("Provider returned HTTP \(code)"); exit(1) }
+            catch { print("Parallel check failed: \(error.localizedDescription)"); exit(1) }
+
         case "model-check":
             do { try await ModelCheck.run(Array(args.dropFirst())) }
             catch { fputs("Model check failed: \(error.localizedDescription)\n", stderr); exit(1) }
@@ -142,6 +147,7 @@ struct UseCLI {
           harness-review demo|TRACE.json [--with codex|claude]   Preview locally or request a CLI critique
           workflows FILE [--model MODEL [--saved-key] | --cli codex|claude [MODEL]]  Scripted or billable multi-turn benchmark
           ocr-check                   Score Vision OCR on generated screens
+          parallel-check MODEL [--saved-key]  Verify parallel tool calls on fake UI and notes (billable)
           model-check COUNT MODEL...  Compare first clicks on generated screens via OpenRouter (billable, 1–50 cases per model)
           ax-page-check [--cli codex|claude]   Synthetic WebKit checks, optional subscription simulation
           ax-check [file.json]        Test local commands against a temporary native window
