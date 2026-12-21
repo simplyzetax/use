@@ -125,8 +125,12 @@ enum LabRun {
                     let rest = ["Details · Projekt Süd", "Vorschau · März-17", "Vorschau · April-17", "November · Kennung 343"]
                     let events = packet.log.split(separator: "\n").map(String.init)
                     // The prompt permits skipping the second click if it is ambiguous.
-                    let valid = [invoice + invoice + rest, invoice + rest].contains { sequence in
-                        sequence.enumerated().map { "\($0.offset + 1) · \($0.element)" } == events
+                    let sequences: [[String]] = [invoice + invoice + rest, invoice + rest]
+                    let valid = sequences.contains { sequence in
+                        let numbered: [String] = sequence.enumerated().map { index, event in
+                            "\(index + 1) · \(event)"
+                        }
+                        return numbered == events
                     }
                     guard valid else { throw Failure.incomplete }
                     return
