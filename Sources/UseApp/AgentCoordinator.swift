@@ -500,6 +500,7 @@ public final class AgentCoordinator {
             conversationEngineSignature = primarySig
             reusingConversationEngine = false
         }
+        var singleToolFallback = Set<String>()
         var textFallback = Set<String>()
         var emptyNative = Set<String>()
         var recoveryUnavailable = false
@@ -856,19 +857,24 @@ public final class AgentCoordinator {
                 activeTurnHasExecutedOSAction = false
                 steeringReplanRequested = false
                 let activityModel = composerModel
+                let reads: Set<ReadTool> = engine.configuration.supportsParallelReads && !singleToolFallback.contains(selected)
+                    ? ReadTool.available(pageOnly: pageOnly, secure: axSnap.isSecureInputActive || AXSnapshotter.isSecureInputActive(),
+                                         gameplay: gameplay, restricted: researchScope.restricted,
+                                         request: currentMessages.last ?? "") : []
                 let streamTask = Task { () -> TurnStreamResult in
                     defer { updateCont.finish() }
                     if let local {
                         updateCont.yield(.init(commandID: localRoute, operation: .ready(local)))
                         return .local(local.shortDescription)
                     }
-                    let res = try await engine.streamNextTurn(
+                    var res = try await engine.streamNextTurn(
                         observationText: obsText,
                         frame: frame,
                         reasoningEffort: effort,
                         compareMotion: gameplay,
                         controlsOnly: false,
                         missedClick: missedClickPoint,
+                        readTools: reads,
                         onTokenChunk: { chunk in
                             if gameplay { return }
                             for upd in parser.feed(chunk) {
@@ -884,6 +890,30 @@ public final class AgentCoordinator {
                             }
                         }
                     )
+                    if !res.readCalls.isEmpty {
+                        try Task.checkCancellation()
+                        let needsScreen = res.readCalls.contains { $0.operation == .inspect || $0.operation == .ocr }
+                        let observation = ReadObservation(frame: frame, snapshot: axSnap, memory: self.memoryStore,
+                                                          monitor: self.inputMonitor, revision: revAtCapture)
+                        guard observation.current(needsScreen: needsScreen), self.pendingSteering.isEmpty else {
+                            self.steeringReplanRequested = true
+                            throw CancellationError()
+                        }
+                        let calls = ParallelReads.authorize(res.readCalls, scope: &self.researchScope,
+                                                           requests: self.conversation.userMessages + currentMessages)
+                        self.composerModel.setActivity(.observing, icon: "doc.text.magnifyingglass",
+                            text: calls.count == 1 ? "Reading…" : "Reading \(calls.count) sources in parallel…",
+                            step: turn, priority: .normal)
+                        res.readResults = try await ParallelReads.run(calls, perform: observation.perform)
+                        try Task.checkCancellation()
+                        if res.readResults.contains(where: { $0.call.operation.remote && $0.status != .success }) {
+                            self.researchScope.lookupFailed()
+                        }
+                        guard observation.current(needsScreen: needsScreen), self.pendingSteering.isEmpty else {
+                            self.steeringReplanRequested = true
+                            throw CancellationError()
+                        }
+                    }
                     if gameplay {
                         let program = (parser.feed(res.rawAssistantText) + parser.finish()).compactMap { update -> DesktopAction? in
                             if case let .ready(action) = update.operation { return action }
@@ -1398,6 +1428,12 @@ public final class AgentCoordinator {
                     ))
                     // Never re-send a burst after any command could have run.
                     if !sawAnyAction, !Task.isCancelled {
+                        if !reads.isEmpty, case EngineError.httpError(_, let code, _) = error,
+                           [400, 404, 422].contains(code) {
+                            singleToolFallback.insert(selected)
+                            pendingNackNote = "Provider declined parallel tools. Use desktop_actions alone."
+                            continue
+                        }
                         if selected != primary.model {
                             recoveryUnavailable = true
                             pendingNackNote = "Recovery model unavailable. Reassess the current state."
@@ -1417,6 +1453,22 @@ public final class AgentCoordinator {
                     }
                     throw error
                 }
+                let readResults = streamResult.readResults
+                let receivedWebEvidence = readResults.contains { $0.status == .success && $0.call.operation.remote }
+                if !readResults.isEmpty {
+                    sawAnyAction = true
+                    lookahead.invalidate()
+                    recorder.invalidate()
+                    for (index, result) in readResults.enumerated() {
+                        let tool = ReadTool(rawValue: result.call.name)?.rawValue ?? "Rejected tool"
+                        let phase = result.status == .success ? "observation" : result.status.rawValue
+                        logActionEvent("read_\(index + 1)", phase: phase, desc: tool, detail: "\(result.milliseconds) ms")
+                        composerModel.pushActionLog("\(tool) · \(result.status.rawValue) · \(result.milliseconds) ms")
+                    }
+                    if readResults.allSatisfy({ $0.status != .success }) {
+                        runtime.failure = "No reads succeeded. Check the individual tool results and respect any restrictions."
+                    }
+                }
                 if let feedback = streamResult.harnessFeedback {
                     composerModel.harnessFeedback = feedback
                     logActionEvent("harness", phase: "observation", desc: "Harness feedback", detail: feedback)
@@ -1425,8 +1477,9 @@ public final class AgentCoordinator {
                     runtime.failure = "Unclosed conditional. Re-inspect."
                 }
                 evidence.record(inputs: inputs, failure: runtime.failure != nil && !deferredCompletion,
-                                refused: turnActionEvents.contains { ["blocked", "declined"].contains($0.phase) },
-                                research: answeredOnResearchCard || pendingResearch != nil)
+                                refused: !readResults.contains(where: { $0.status == .success }) &&
+                                    turnActionEvents.contains { ["blocked", "declined"].contains($0.phase) },
+                                research: receivedWebEvidence || answeredOnResearchCard || pendingResearch != nil)
                 if evidence.completion() == .done { lastFailure = nil }
                 if let failure = runtime.failure {
                     lastFailure = failure
@@ -1500,7 +1553,7 @@ public final class AgentCoordinator {
                         }
                     }
                 }
-                engine.completeToolTurn(events: turnActionEvents, note: pendingNackNote)
+                engine.completeToolTurn(events: turnActionEvents, note: pendingNackNote, reads: readResults)
                 let wallMs = (ProcessInfo.processInfo.systemUptime - turnStart) * 1000
 
                 // Record AVASTiming telemetry
@@ -1907,7 +1960,7 @@ public final class AgentCoordinator {
                 requests: conversation.userMessages + [activeGoal] + sessionSteeringHistory,
                 memoryFacts: memoryFacts
             ) else {
-                runtime.failure = "Research refused. Only use an exact public search phrase from an explicit web request, once per query. Do not retry via browser."
+                runtime.failure = (researchScope.refusal ?? .unclear).message
                 runtime.detail = runtime.failure
                 return .continued(mutatedOS: false)
             }

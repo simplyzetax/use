@@ -44,6 +44,18 @@ Use the comparison script for saved live TSVs. It rejects missing or duplicate t
 scripts/compare-evals.py Evals/workflows.json --before before/*.tsv --after after/*.tsv
 ```
 
+## Parallel tool calls
+
+Run `swift test -c release --filter ParallelReadTests` offline. The fixtures interleave streaming fragments, check actual concurrency and verify that each tool ID receives only its own result. Add a stream variant in `BatchFixture` to test a new provider failure. Invalid and mixed batches must emit zero desktop commands, including cursor previews.
+
+For a **billable** two-turn OpenRouter check using `OPENROUTER_API_KEY` or the optional saved key, run
+
+```sh
+swift run -c release use-cli parallel-check deepseek/deepseek-v4.1-flash-1214:nitro --saved-key
+```
+
+The check sends a generated image, requests two native calls, supplies two random codes as synthetic tool results and checks the final answer in order. It never executes model commands or reads the desktop or notes. It tests the provider protocol and result mapping. It does not measure end-to-end desktop speed.
+
 ## Subscription and realtime checks
 
 All examples below use the built `.build/release/use-cli`. Only the app's normal desktop mode dispatches model commands. The workflow runner simulates them in memory. An explicit `--cli` uses one signed-in CLI, a fresh process per turn, high reasoning effort and the current generated screenshot. This consumes plan limits. The CLI mode never falls back to an HTTP provider. Keep private datasets out of these commands.

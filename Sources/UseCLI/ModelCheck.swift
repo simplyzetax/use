@@ -129,6 +129,52 @@ enum ModelCheck {
         }
     }
 
+    /// Two synthetic turns, no real notes, screenshots, web requests from
+    /// the model, or desktop execution. Only the OpenRouter transport is live.
+    @MainActor static func parallelCheck(_ args: [String]) async throws -> Bool {
+        guard let model = args.first, !model.hasPrefix("--"),
+              args.count == 1 || (args.count == 2 && args[1] == "--saved-key") else {
+            print("parallel-check MODEL [--saved-key]")
+            return false
+        }
+        let saved = args.count == 2 ? UserDefaults(suiteName: "ai.t3.use")?.string(forKey: "use.openRouterApiKey") : nil
+        guard let key = saved ?? ProcessInfo.processInfo.environment["OPENROUTER_API_KEY"], !key.isEmpty else {
+            throw EngineError.missingAPIKey(.openRouter)
+        }
+        await ModelCatalog.shared.warm()
+        let config = await ModelCatalog.shared.resolved(.init(provider: .openRouter, apiKey: key, model: model))
+        guard config.supportsParallelReads else { print("Parallel tool support unavailable."); return false }
+        let engine = CerebrasEngine(configuration: config)
+        let image = try fixture(0).image
+        engine.resetSession(pictureSize: image.pictureSize, cursorSpeed: .fast, memoryPreamble: "")
+        let tools: Set<ReadTool> = [.inspect, .memory]
+        let first = try await engine.streamNextTurn(observationText: """
+            User goal: Synthetic test. In your first response call inspect_ui and read_memory(path: "preferences.md") together,
+            exactly once each. No desktop actions. The results contain two synthetic test codes.
+            On the next turn return done with only the UI code, a space, then the preferences code.
+            """, frame: image, reasoningEffort: .low, readTools: tools, onTokenChunk: { _ in })
+        print("First turn · \(first.readCalls.count) calls · USD \(first.billedUSD.map { String($0) } ?? "unknown")")
+        guard first.readCalls.count == 2,
+              Set(first.readCalls.map(\.operation)) == [.inspect, .memory("preferences.md")] else { return false }
+        let ui = String(UUID().uuidString.prefix(6)), preference = String(UUID().uuidString.prefix(6))
+        var scope = ResearchScope()
+        let plan = ParallelReads.authorize(first.readCalls, scope:&scope, requests:["Inspect the UI and read preferences.md"])
+        guard plan == first.readCalls else { return false }
+        let results = try await ParallelReads.run(plan) { operation in
+            if operation == .inspect { return "UI code: " + ui }
+            return "Preferences code: " + preference
+        }
+        engine.completeToolTurn(events: [], note: nil, reads: results)
+        let second = try await engine.streamNextTurn(observationText: "Same synthetic fixture. Report the two codes now.",
+            frame: image, reasoningEffort: .low, readTools: tools, onTokenChunk: { _ in })
+        print("Second turn · USD \(second.billedUSD.map { String($0) } ?? "unknown")")
+        guard second.readCalls.isEmpty, !second.rawAssistantText.contains(where: \.isNewline),
+              case .done(let answer) = StreamingCommandParser().parseCompletedLine(second.rawAssistantText),
+              answer == ui + " " + preference else { return false }
+        print("Verified two native calls and correct answer from separate results.")
+        return true
+    }
+
     @MainActor static func run(_ args: [String]) async throws {
         guard args.count >= 2, let count = Int(args[0]), (1...50).contains(count) else {
             print("model-check COUNT(1-50) MODEL [MODEL ...] [--saved-key]"); return

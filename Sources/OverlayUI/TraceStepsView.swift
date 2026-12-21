@@ -42,6 +42,14 @@ struct TraceStepsView: View {
                                 let event = turn.actions[i]
                                 if event.commandID == "harness", let feedback = event.detail {
                                     Label { Text(verbatim: feedback) } icon: { Image(systemName: "stethoscope") }
+                                } else if event.commandID.hasPrefix("read_") {
+                                    HStack {
+                                        Image(systemName: event.phase == "observation" ? "checkmark.circle" : "exclamationmark.triangle")
+                                        Text(verbatim: event.description)
+                                        if event.phase != "observation" { Text(event.phase.capitalized) }
+                                        Spacer()
+                                        Text(event.detail ?? "").monospacedDigit()
+                                    }.font(.callout).foregroundStyle(.secondary)
                                 } else if !["begin", "ready", "observation"].contains(event.phase) {
                                     Text(verbatim: event.phase.capitalized + " · " + event.description)
                                         .font(.callout).foregroundStyle(.secondary)
