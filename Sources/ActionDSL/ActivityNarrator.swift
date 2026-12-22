@@ -98,6 +98,12 @@ public enum ActivityNarrator {
                 return Summary(icon: "cursorarrow.click", text: "Selecting \"\(clip(target, max: 34))\"")
             case let .appMenu(title):
                 return Summary(icon: "menubar.rectangle", text: "Opening menu \"\(clip(title, max: 34))\"")
+            case let .menuPath(segments):
+                return Summary(icon: "menubar.rectangle", text: "Menu · \(clip(segments.joined(separator: " › "), max: 36))")
+            case let .setValue(target, _):
+                return Summary(icon: "bolt.horizontal.fill", text: "Setting \"\(clip(target, max: 30))\"")
+            case let .whenAppears(cond, _):
+                return Summary(icon: "bolt.circle", text: "Auto-step on \"\(clip(cond, max: 30))\"")
             case let .waitFor(.semantic, condition):
                 return Summary(icon: "bolt.circle", text: "Waiting: \(clip(condition, max: 36))", isPassiveWait: false)
             case let .waitFor(.app, name):

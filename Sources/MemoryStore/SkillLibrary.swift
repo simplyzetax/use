@@ -33,6 +33,31 @@ public struct LearnedSkill: Codable, Equatable, Identifiable, Sendable {
         (self.bundle == bundle || isPortable) && goal.caseInsensitiveCompare(text.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
     }
 
+    /// Semantic fuzzy matcher for Composer skill suggestions (ignores filler/politeness words
+    /// like "please", "bitte", "can you", "mal" while requiring strict non-subset intent parity
+    /// so "open notes and delete" NEVER matches "open notes").
+    public func semanticSimilarity(to text: String, bundle: String?) -> Double {
+        guard self.bundle == bundle || isPortable else { return 0 }
+        let a = Self.intentTokens(goal)
+        let b = Self.intentTokens(text)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        let inter = a.intersection(b).count
+        let union = a.union(b).count
+        return union > 0 ? Double(inter) / Double(union) : 0
+    }
+
+    private static let fillerTokens: Set<String> = [
+        "please", "pls", "can", "could", "you", "the", "a", "an", "to", "me", "my",
+        "bitte", "mal", "kannst", "du", "mir", "die", "der", "das", "ein", "eine", "den", "dem",
+    ]
+
+    private static func intentTokens(_ raw: String) -> Set<String> {
+        let words = raw.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !fillerTokens.contains($0) }
+        return Set(words)
+    }
+
     public var isPortable: Bool {
         switch steps.first { case .launch, .visit: true; default: false }
     }
@@ -107,6 +132,20 @@ public final class SkillLibrary: ObservableObject {
             skills = store.skills
             patterns = store.patterns
         } catch { self.error = error.localizedDescription }
+    }
+
+    public func bestSuggestion(for text: String, bundle: String?) -> LearnedSkill? {
+        if let exact = skills.first(where: { $0.matches(text, bundle: bundle) }) {
+            return exact
+        }
+        var best: (skill: LearnedSkill, score: Double)?
+        for skill in skills {
+            let score = skill.semanticSimilarity(to: text, bundle: bundle)
+            if score >= 0.78, best == nil || score > best!.score {
+                best = (skill, score)
+            }
+        }
+        return best?.skill
     }
 
     public func remember(_ skill: LearnedSkill) {

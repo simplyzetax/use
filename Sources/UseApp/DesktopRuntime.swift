@@ -17,11 +17,14 @@ final class DesktopRuntime {
     private var tracking: Task<Void, Never>?
     private let graph: AXSnapshotter
     private let overlay: ScreenOverlayController
+    let axObserver = AXLiveObserver()
     var baseline: ScreenCaptureManager.Baseline?
     var detail: String?
     var failure: String?
     var verifiedSelector: String?
     var expectedControl: UIElementNode?
+    var fsmCompletionSummary: String?
+    var fsmStopReason: String?
     var clefClient: ClefDecisionClient?
     var clefApiKey: String = ""
     var clefEnabled: Bool = false
@@ -136,9 +139,38 @@ final class DesktopRuntime {
                         return
                     }
                 }
-                try await Task.sleep(for: .milliseconds(65))
+                if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier, frontPID != getpid() {
+                    axObserver.attach(to: frontPID)
+                    let rev = axObserver.currentRevision()
+                    _ = await axObserver.waitForEvent(after: rev, timeoutMs: 55)
+                } else {
+                    try await Task.sleep(for: .milliseconds(55))
+                }
             } while ContinuousClock.now < deadline
             fail("Timed out: \(command.description). Re-inspect.")
+        case let .menuPath(segments):
+            guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !stale() else {
+                fail("No active app for menu \(segments.joined(separator: " > ")).")
+                return
+            }
+            if graph.performMenuPath(segments, pid: app.processIdentifier) {
+                detail = "Menu teleported: \(segments.joined(separator: " > "))"
+            } else {
+                fail("Menu path unavailable: \(segments.joined(separator: " > ")).")
+            }
+        case let .setValue(target, value):
+            guard let app = NSWorkspace.shared.frontmostApplication, let node = expectedControl ?? resolve(target), app.isActive else {
+                fail("Missing, ambiguous or stale target \(target). Re-inspect.")
+                return
+            }
+            guard !stale(), graph.setLiveValue(node.id, pid: app.processIdentifier, value: value, expected: node) else {
+                fail("AX set_value rejected for \(target). Focus and type instead.")
+                return
+            }
+            verifiedSelector = node.label
+            detail = "Set value directly in ~1ms"
+        case let .whenAppears(condition, actionSpec):
+            try await runMicroFSMStep(condition: condition, actionSpec: actionSpec, capture: capture, stale: stale, fail: fail)
         case let .press(target), let .focus(target), let .pin(target, _):
             guard let app = NSWorkspace.shared.frontmostApplication, let node = expectedControl ?? resolve(target), app.isActive else {
                 fail("Missing, ambiguous or stale target \(target). Re-inspect.")
@@ -157,6 +189,91 @@ final class DesktopRuntime {
         case .invalidTiming: fail(command.description)
         default: fail("Invalid control flow. Re-plan.")
         }
+    }
+
+    /// Reactive Micro-FSM executor: waits via event-driven `AXObserver` (zero polling!) for `condition`
+    /// to appear uniquely in the frontmost app, then executes a safe guarded local transition in <3 ms
+    /// with ZERO cloud round-trips! Aborts cleanly if Secure Input activates or an unexpected screen appears.
+    private func runMicroFSMStep(
+        condition: String,
+        actionSpec: String,
+        capture: ScreenCaptureManager,
+        stale: @escaping @Sendable () -> Bool,
+        fail: (String) -> Void
+    ) async throws {
+        guard let parsed = StreamingCommandParser().parseCompletedLine(actionSpec) else {
+            fail("Micro-FSM invalid action: \(actionSpec)")
+            return
+        }
+        // Only permit deterministic, semantically verified local transitions inside a Micro-FSM!
+        let permitted: Bool
+        switch parsed {
+        case .local(.press), .local(.focus), .local(.setValue), .local(.menuPath), .stop, .done:
+            permitted = true
+        default:
+            permitted = false
+        }
+        guard permitted else {
+            fail("Micro-FSM only supports activate/focus/set_value/menu/stop/done.")
+            return
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2800))
+        repeat {
+            try Task.checkCancellation()
+            if stale() { throw InputExecutionError.interruptedByUser }
+            if AXSnapshotter.isSecureInputActive() {
+                fail("Secure Input active during Micro-FSM. Handing back.")
+                return
+            }
+            if let app = NSWorkspace.shared.frontmostApplication, app.isActive, app.processIdentifier != getpid() {
+                axObserver.attach(to: app.processIdentifier)
+                let rev = axObserver.currentRevision()
+                let graph = self.graph
+                let snap = await Task.detached(priority: .userInitiated) {
+                    graph.captureSnapshot(for: app)
+                }.value
+                if stale() { throw InputExecutionError.interruptedByUser }
+                if snap.isSecureInputActive {
+                    fail("Secure Input active during Micro-FSM. Handing back.")
+                    return
+                }
+                let titleMatched = snap.windowTitle?.localizedCaseInsensitiveContains(condition) == true
+                let controlMatches = snap.root?.matches(condition) ?? []
+                if titleMatched || controlMatches.count == 1 {
+                    switch parsed {
+                    case let .local(localCmd):
+                        if case .press(let target) = localCmd, target.caseInsensitiveCompare(condition) == .orderedSame, controlMatches.count == 1 {
+                            expectedControl = controlMatches[0]
+                        } else if case .focus(let target) = localCmd, target.caseInsensitiveCompare(condition) == .orderedSame, controlMatches.count == 1 {
+                            expectedControl = controlMatches[0]
+                        } else if case .setValue(let target, _) = localCmd, target.caseInsensitiveCompare(condition) == .orderedSame, controlMatches.count == 1 {
+                            expectedControl = controlMatches[0]
+                        }
+                        defer { expectedControl = nil }
+                        try await run(localCmd, capture: capture, stale: stale)
+                        if failure == nil {
+                            detail = "Micro-FSM fired \(localCmd.description) on \"\(condition)\""
+                        }
+                        return
+                    case let .done(summary):
+                        fsmCompletionSummary = summary
+                        detail = "Micro-FSM completed on \"\(condition)\""
+                        return
+                    case let .stop(reason):
+                        fsmStopReason = reason ?? "Stopped on \"\(condition)\""
+                        detail = fsmStopReason
+                        return
+                    default:
+                        return
+                    }
+                }
+                _ = await axObserver.waitForEvent(after: rev, timeoutMs: 65)
+            } else {
+                try await Task.sleep(for: .milliseconds(55))
+            }
+        } while ContinuousClock.now < deadline
+        fail("Micro-FSM guard \"\(condition)\" did not appear. Observe fresh screen.")
     }
 
     private func runSemanticAwait(

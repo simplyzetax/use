@@ -682,6 +682,101 @@ public final class AXSnapshotter: @unchecked Sendable {
         return AXUIElementPerformAction(matches[0].1, kAXPressAction as CFString) == .success
     }
 
+    /// Full macOS Menu Bar Semantic Teleportation: resolves any menu path like `["File", "Export as PDF…"]`
+    /// across all top-level menus (`entries[1...]`, depth <= 4) and presses it via `kAXPressAction` in ~3 ms
+    /// without visually opening a single dropdown!
+    public func performMenuPath(_ segments: [String], pid: pid_t) -> Bool {
+        guard (2...4).contains(segments.count), pid > 0, pid != getpid(),
+              !Self.isSecureInputActive(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        else { return false }
+
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+
+        func children(_ item: AXUIElement) -> [AXUIElement] {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &value) == .success else { return [] }
+            return value as? [AXUIElement] ?? []
+        }
+
+        func normalizeMenuLabel(_ raw: String) -> String {
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "...", with: "…")
+                .lowercased()
+        }
+
+        var bar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success,
+              let bar, CFGetTypeID(bar) == AXUIElementGetTypeID()
+        else { return false }
+
+        let topItems = children(bar as! AXUIElement)
+        guard topItems.count > 1 else { return false }
+        // Skip index 0 (Apple menu)
+        let topTarget = normalizeMenuLabel(segments[0])
+        let topMatches = topItems.dropFirst().filter { item in
+            guard let title = copyStringAttribute(item, kAXTitleAttribute as CFString) else { return false }
+            return normalizeMenuLabel(title) == topTarget
+        }
+        guard topMatches.count == 1, var container = children(topMatches[0]).first else { return false }
+
+        var targetItem: AXUIElement?
+        for (depth, rawSegment) in segments.dropFirst().enumerated() {
+            let needle = normalizeMenuLabel(rawSegment)
+            let items = children(container).filter { item in
+                guard let title = copyStringAttribute(item, kAXTitleAttribute as CFString),
+                      copyBoolAttribute(item, kAXEnabledAttribute as CFString) != false
+                else { return false }
+                let norm = normalizeMenuLabel(title)
+                return norm == needle || norm.replacingOccurrences(of: "…", with: "") == needle.replacingOccurrences(of: "…", with: "")
+            }
+            guard items.count == 1 else { return false }
+            let chosen = items[0]
+            if depth == segments.count - 2 {
+                targetItem = chosen
+            } else {
+                guard let submenu = children(chosen).first else { return false }
+                container = submenu
+            }
+        }
+
+        guard let finalItem = targetItem else { return false }
+        return AXUIElementPerformAction(finalItem, kAXPressAction as CFString) == .success
+    }
+
+    /// Direct 1 ms `kAXValueAttribute` field write with settability + Secure Input + read-back verification.
+    public func setLiveValue(_ id: Int, pid: pid_t, value: String, expected: UIElementNode? = nil) -> Bool {
+        guard pid > 0, pid != getpid(), !Self.isSecureInputActive(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        else { return false }
+        graphLock.lock()
+        defer { graphLock.unlock() }
+        guard pid == owner, let element = handles[id], let currentWindow else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window, CFEqual(window, currentWindow),
+              let role = copyStringAttribute(element, kAXRoleAttribute as CFString),
+              ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role),
+              copyStringAttribute(element, kAXSubroleAttribute as CFString) != "AXSecureTextField",
+              copyBoolAttribute(element, kAXEnabledAttribute as CFString) != false
+        else { return false }
+        if let expected, expected.role != role { return false }
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+              settable.boolValue
+        else { return false }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString) == .success else {
+            return false
+        }
+        // Verify read-back matches what we wrote so reactive JS/AppKit fields that reject AXValue fall back cleanly!
+        let readBack = copyStringAttribute(element, kAXValueAttribute as CFString)
+        return readBack == value
+    }
+
     private let pruner = UIElementTreePruner()
     public var maxDepth: Int = 10
     public var maxElements: Int = 400

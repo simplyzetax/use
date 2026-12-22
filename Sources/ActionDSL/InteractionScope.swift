@@ -27,12 +27,12 @@ public enum InteractionScope: String, Sendable {
             // No raw pointer, keyboard, links, history, shortcuts or typing.
             // Accessibility actions undergo another ownership check at dispatch.
             switch action {
-            case .local(.press), .local(.focus), .local(.appMenu), .status, .done, .stop, .release, .releaseKey: return true
+            case .local(.press), .local(.focus), .local(.appMenu), .local(.menuPath), .status, .done, .stop, .release, .releaseKey: return true
             default: return false
             }
         case .document:
             switch action {
-            case .openApp, .openURL, .openURLInApp, .research, .hotkey, .local(.appMenu): return false
+            case .openApp, .openURL, .openURLInApp, .research, .hotkey, .local(.appMenu), .local(.menuPath): return false
             default: return true
             }
         case .workspace, .navigation:
