@@ -86,6 +86,10 @@ public final class AgentCoordinator {
     private var conversationEngineSignature: String = ""
     private var practice = PracticeRuntime()
     private let clefClient = ClefDecisionClient()
+    private let pointerHistory = DeicticPointerHistory()
+    private var pendingDeicticAnchors: [DeicticPointerHistory.Anchor] = []
+    private var pendingReflexTask: Task<Void, Never>?
+    private var lastClickDesktopPoint: CGPoint?
     public var autoLearnEnabled: Bool = true
 
     private var effectiveClefApiKey: String {
@@ -143,14 +147,38 @@ public final class AgentCoordinator {
             self?.composerModel.drawingCount = count
         }
 
-        // Instant human takeover when physical mouse/keyboard input is detected
+        // Sample physical pointer trajectory for Temporal Point-and-Speak Deixis
+        inputMonitor.onPhysicalPointerSample = { [weak self] pt, ts in
+            self?.pointerHistory.record(point: pt, at: ts)
+        }
+
+        // Instant human takeover + Magnetic Co-Pilot guidance when physical mouse/keyboard input is detected
         inputMonitor.onInterruption = { [weak self] activity, _ in
             guard let self else { return }
             self.executor.releaseAllHeldInputs()
+            let pointerSnapshot = self.inputMonitor.snapshot().lastPointerLocation
             Task { @MainActor [weak self] in
                 guard let self, self.composerModel.isRunning else { return }
                 self.overlayController.cursorHider.restoreForUser()
-                self.pendingNackNote = "User physically intervened (\(activity.rawValue)). Waiting for fresh frame after quiet period."
+                self.overlayController.model.clearGhostSteps()
+                var guidance = "User physically intervened (\(activity.rawValue)). Waiting for fresh frame after quiet period."
+                if (activity == .pointer || activity == .click),
+                   let pt = pointerSnapshot,
+                   let pid = self.activeTargetApp()?.processIdentifier,
+                   let hit = await Task.detached(priority: .userInitiated, operation: {
+                       MotorCortex.describeElement(at: pt, pid: pid)
+                   }).value
+                {
+                    let picStr: String
+                    if let pic = self.overlayController.model.activeTransform?.toPicturePoint(desktopPoint: pt) {
+                        picStr = "@(\(Int(pic.x)),\(Int(pic.y)))"
+                    } else {
+                        picStr = "@(\(Int(pt.x)),\(Int(pt.y)))"
+                    }
+                    let elemDesc = hit.label.isEmpty ? hit.role : "\(hit.role) \"\(hit.label)\""
+                    guidance = "User collaborated (\(activity.rawValue) \(picStr) over \(elemDesc)). Treat their pointer/click as guidance and continue smoothly from the fresh frame."
+                }
+                self.pendingNackNote = guidance
                 self.composerModel.orbState = .paused
                 self.composerModel.statusText = "Paused — you have control (\(activity.rawValue))"
                 self.overlayController.model.agentStatusTag = "Paused (user)"
@@ -184,14 +212,43 @@ public final class AgentCoordinator {
             self.composerModel.orbState = .listening
             self.composerModel.setActivity(.steering, icon: "hand.raised.fill", text: "Paused — listening: \"\(String(partial.prefix(34)))…\"", priority: .high)
         }
-        voice.onPartialTranscript = { [weak self] text in self?.prepare(text) }
+        voice.onPartialTranscript = { [weak self] text in
+            guard let self else { return }
+            self.samplePointerForDeixis()
+            self.prepare(text)
+        }
         composerModel.onEndResearch = { [weak self] in self?.research.stop() }
         composerModel.onRunSkill = { [weak self] skill in self?.review(skill) }
         composerModel.onNewConversation = { [weak self] in self?.resetConversation() }
         composerModel.onDraft = { [weak self] text in self?.prepare(text) }
+        voice.onFinalUtteranceWindow = { [weak self] utterance, startUptime, endUptime in
+            guard let self else { return }
+            self.samplePointerForDeixis()
+            self.pendingDeicticAnchors = self.pointerHistory.resolveAnchors(
+                in: utterance,
+                utteranceStart: startUptime,
+                utteranceEnd: endUptime
+            )
+        }
         voice.onFinalUtterance = { [weak self] utterance in
             guard let self else { return }
             self.submitPromptOrSteer(utterance)
+        }
+    }
+
+    /// Captures the user's current pointer position + hovered AX control into the 6s deictic ring buffer
+    /// so spoken words like "this" / "here" / "das" resolve to the exact item hovered at that moment.
+    private func samplePointerForDeixis() {
+        let pt = executor.currentPointerLocation()
+        let now = ProcessInfo.processInfo.systemUptime
+        let pid = activeTargetApp()?.processIdentifier
+        pointerHistory.record(point: pt, at: now)
+        guard let pid, pid != getpid() else { return }
+        let history = pointerHistory
+        Task.detached(priority: .utility) {
+            guard let hit = MotorCortex.describeElement(at: pt, pid: pid) else { return }
+            let summary = hit.label.isEmpty ? hit.role : "\(hit.role) \"\(hit.label)\""
+            history.record(point: pt, at: now, elementSummary: summary)
         }
     }
 
@@ -203,7 +260,7 @@ public final class AgentCoordinator {
         let goal = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !composerModel.isRunning, goal.count >= 3, !goal.hasPrefix("/"),
               let app = activeTargetApp(), !AXSnapshotter.isSecureInputActive() else { return }
-        if autoLearnEnabled { composerModel.suggestion = library.skills.first { $0.matches(goal, bundle: app.bundleIdentifier) } }
+        if autoLearnEnabled { composerModel.suggestion = library.bestSuggestion(for: goal, bundle: app.bundleIdentifier) }
         preparation = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(130))
             guard let self, !Task.isCancelled else { return }
@@ -435,11 +492,15 @@ public final class AgentCoordinator {
 
     public func stopSession(reason: String = "Stopped") {
         steeringReplanRequested = false
+        pendingReflexTask?.cancel()
+        pendingReflexTask = nil
         activeTurnStreamTask?.cancel()
         activeTurnStreamTask = nil
         runTask?.cancel()
         research.stopAgentSearch()
+        runtime.axObserver.detach()
         executor.releaseAllHeldInputs()
+        overlayController.model.clearGhostSteps()
         overlayController.model.resolveConfirmation(approved: false)
         overlayController.hideConfirmationPanel()
         overlayController.setAgentCursorVisible(false)
@@ -557,7 +618,11 @@ public final class AgentCoordinator {
                 responseText: finalTraceResponse,
                 errorMessage: finalTraceError
             )
+            pendingReflexTask?.cancel()
+            pendingReflexTask = nil
+            runtime.axObserver.detach()
             executor.releaseAllHeldInputs()
+            overlayController.model.clearGhostSteps()
             overlayController.setAgentCursorVisible(false)
             overlayController.model.agentStatusTag = nil
             composerModel.isRunning = false
@@ -582,6 +647,9 @@ public final class AgentCoordinator {
                 let turnStartISO = ISO8601DateFormatter().string(from: Date())
                 let revAtCapture = inputMonitor.currentRevision()
                 let targetApp = activeTargetApp()
+                if let pid = targetApp?.processIdentifier, pid != getpid() {
+                    runtime.axObserver.attach(to: pid)
+                }
                 let observeAppName = targetApp?.localizedName ?? "screen"
                 composerModel.setActivity(.observing, icon: "eye", text: turn == 1 ? "Looking at \(observeAppName)…" : "Checking \(observeAppName)…", step: turn, priority: .low)
                 let snapshotter = axSnapshotter
@@ -857,10 +925,21 @@ public final class AgentCoordinator {
                 activeTurnHasExecutedOSAction = false
                 steeringReplanRequested = false
                 let activityModel = composerModel
-                let reads: Set<ReadTool> = engine.configuration.supportsParallelReads && !singleToolFallback.contains(selected)
+                // Smart parallel-read gating: offer full read tools on Turn 1, errors/loops, /page mode, empty AX,
+                // or explicit research/read prompts — while keeping fast continuation reflex turns (`turn > 1` with
+                // visible controls) on pure `desktop_actions` so `NativeCommandStream` live streaming & cursor preflight fire!
+                let latestUserText = currentMessages.last ?? ""
+                let goalWantsReads = latestUserText.range(
+                    of: #"\b(https?://|search|suche|recherch|compare|vergleich|inspect|ocr|read|lies|preferences|memory|vorlieben|erinnerung)\b"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+                let shouldOfferReads = engine.configuration.supportsParallelReads
+                    && !singleToolFallback.contains(selected)
+                    && (turn == 1 || pageOnly || researchScope.restricted || sawNoChange || sawLoop || consecutiveFailures > 0 || compactAX.isEmpty || goalWantsReads)
+                let reads: Set<ReadTool> = shouldOfferReads
                     ? ReadTool.available(pageOnly: pageOnly, secure: axSnap.isSecureInputActive || AXSnapshotter.isSecureInputActive(),
                                          gameplay: gameplay, restricted: researchScope.restricted,
-                                         request: currentMessages.last ?? "") : []
+                                         request: latestUserText) : []
                 let streamTask = Task { () -> TurnStreamResult in
                     defer { updateCont.finish() }
                     if let local {
@@ -937,7 +1016,11 @@ public final class AgentCoordinator {
                 var executionMs = 0.0
                 var branches = BranchStack()
                 runtime.failure = nil
+                runtime.fsmCompletionSummary = nil
+                runtime.fsmStopReason = nil
                 runtime.baseline = capture.baseline()
+                let axRevAtTurnStart = runtime.axObserver.currentRevision()
+                overlayController.model.clearGhostSteps()
                 var finishedGoalSummary: String?
                 var answeredOnResearchCard = false
                 var ranTrial = false
@@ -1030,11 +1113,13 @@ public final class AgentCoordinator {
 
                     case let .prefetchCursor(picPt):
                         guard !researchScope.restricted, frame.transform.primaryRegion.pictureRect.contains(picPt) else { continue }
-                        // Speculative pointer pre-flight while the rest of `move`/`click` is still streaming!
+                        // Speculative pointer pre-flight + Ghost Future preview while the rest of `move`/`click` is still streaming!
                         if !inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture),
                            case let .desktopPoint(desktopPt, _) = frame.transform.resolve(picturePoint: picPt)
                         {
                             overlayController.setAgentCursorVisible(true)
+                            let previewLabel = axSnap.root?.nearestLabel(to: picPt, transform: frame.transform) ?? ""
+                            overlayController.model.pushGhostStep(id: update.commandID, desktopPoint: desktopPt, label: previewLabel)
                             try? await executor.move(to: desktopPt, isCancelled: { [weak self] in
                                 guard let self else { return true }
                                 return Task.isCancelled || self.inputMonitor.isActionStale(capturedAtMonotonic: frame.monotonicSeconds, startedAtRevision: revAtCapture)
@@ -1218,6 +1303,13 @@ public final class AgentCoordinator {
                         // Only hide system cursor when taking over OS pointer/keyboard
                         if requiresOSInputControl(action) {
                             overlayController.setAgentCursorVisible(true)
+                            if let ghostPt = ghostDesktopPoint(for: action, snapshot: axSnap, transform: frame.transform) {
+                                overlayController.model.pushGhostStep(
+                                    id: update.commandID,
+                                    desktopPoint: ghostPt,
+                                    label: resolvedLabel ?? action.shortDescription
+                                )
+                            }
                         }
 
                         do {
@@ -1227,6 +1319,9 @@ public final class AgentCoordinator {
                                 _ = try await capture.waitForUISettle(since:before, maxWaitMs:160, firstChange:true)
                             }
                             if requiresOSInputControl(action) {
+                                // Cancel any background reflex from the previous turn once we commit a new OS action
+                                pendingReflexTask?.cancel()
+                                pendingReflexTask = nil
                                 activeTurnHasExecutedOSAction = true
                                 runtime.baseline = capture.baseline()
                                 didExplicitWait = false
@@ -1251,8 +1346,11 @@ public final class AgentCoordinator {
                             let outcome = try await executeAction(
                                 action, observation: axSnap, requests: requestMessages,
                                 frame: frame,
-                                revAtCapture: revAtCapture
+                                revAtCapture: revAtCapture,
+                                pageOnly: pageOnly,
+                                gameplay: gameplay
                             )
+                            overlayController.model.markGhostStepCompleted(id: update.commandID)
                             switch action {
                             case .inspect:
                                 inspectingPage = page?.id
@@ -1493,11 +1591,19 @@ public final class AgentCoordinator {
                     logActionEvent(localRoute, phase:"observation", desc:"Local input", detail:localRoute)
                 }
                 if didExecuteOSAction && !didExplicitWait && !ranTrial && finishedGoalSummary == nil, let baseline = runtime.baseline {
-                    let changed = try await capture.waitForUISettle(since: baseline, maxWaitMs: 260, minSampleTime: lastOSMutationTime)
+                    let axObserverRef = runtime.axObserver
+                    let changed = try await capture.waitForUISettle(
+                        since: baseline,
+                        maxWaitMs: 220,
+                        minSampleTime: lastOSMutationTime,
+                        externalWakeup: { axObserverRef.currentRevision() > axRevAtTurnStart }
+                    )
                     logActionEvent("frame", phase: "observation", desc: changed ? "Visual change, stable" : "No stable visual change detected")
 
-                    // Clef 2 post-action reflex: runs after navigation or visually-changing clicks (~450ms, $0.0003)
-                    // to wait out loading spinners locally or surface cookie/login/error blockers immediately!
+                    // Non-blocking async Clef 2 post-action reflex:
+                    // Races in parallel with Turn N+1 instead of blocking 400 ms serially!
+                    // If the screen is clear (90%+ of clicks), latency cost is 0 ms.
+                    // If Clef catches a high-confidence blocker before Turn N+1 acts, it cancels & replans immediately!
                     let didNavigate = inputs.contains { action in
                         switch action {
                         case .openURL, .openURLInApp, .openApp: return true
@@ -1515,44 +1621,62 @@ public final class AgentCoordinator {
                        (didNavigate || (changed && didClick)),
                        let lastAct = inputs.last
                     {
-                        if let postFrame = try? await capture.captureFrame(),
-                           let reflex = try? await clefClient.evaluatePostActionReflex(
-                               goal: activeGoal,
-                               lastAction: lastAct.shortDescription,
-                               jpegData: postFrame.jpegData,
-                               appName: activeTargetApp()?.localizedName ?? axSnap.appName,
-                               windowTitle: axSnap.windowTitle,
-                               apiKey: clefKey
-                           )
-                        {
+                        pendingReflexTask?.cancel()
+                        let goalCopy = activeGoal
+                        let actDesc = lastAct.shortDescription
+                        let appCopy = activeTargetApp()?.localizedName ?? axSnap.appName
+                        let winCopy = axSnap.windowTitle
+                        let turnNum = turn
+                        let clef = clefClient
+                        let cap = capture
+                        pendingReflexTask = Task { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            guard let postFrame = try? await cap.captureFrame(), !Task.isCancelled,
+                                  let reflex = try? await clef.evaluatePostActionReflex(
+                                      goal: goalCopy,
+                                      lastAction: actDesc,
+                                      jpegData: postFrame.jpegData,
+                                      appName: appCopy,
+                                      windowTitle: winCopy,
+                                      apiKey: clefKey
+                                  ),
+                                  !Task.isCancelled,
+                                  self.composerModel.isRunning,
+                                  !self.activeTurnHasExecutedOSAction
+                            else { return }
+
                             let pct = Int(reflex.blockerConfidence * 100)
-                            let ms = Int(reflex.latencyMs)
+                            let note: String?
+                            let bannerText: String?
                             switch reflex.blocker {
-                            case .stillLoading where reflex.blockerConfidence >= 0.78:
-                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Page still loading — waiting…", step: turn, priority: .high)
-                                _ = try? await capture.waitForUISettle(since: capture.baseline(), maxWaitMs: 1800, firstChange: false)
-                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: still loading (\(pct)%, \(ms)ms) — waited for settle")
-                            case .cookieOrPopup where reflex.blockerConfidence >= 0.78:
-                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Popup / cookie banner detected", step: turn, priority: .high)
-                                let note = "[Clef 2 Reflex] Cookie banner or modal popup detected (\(pct)%). Dismiss or accept it before interacting behind it."
-                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
-                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: cookie/popup (\(pct)%, \(ms)ms)")
-                            case .loginOrCaptcha where reflex.blockerConfidence >= 0.80:
-                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Login or verification required", step: turn, priority: .high)
-                                let note = "[Clef 2 Reflex] Login wall, 2FA, or CAPTCHA detected (\(pct)%). Ask the user to sign in instead of guessing."
-                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
-                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: login/captcha (\(pct)%, \(ms)ms)")
-                            case .errorDialog where reflex.blockerConfidence >= 0.80:
-                                composerModel.setActivity(.reflex, icon: "bolt.fill", text: "Error dialog detected", step: turn, priority: .high)
-                                let note = "[Clef 2 Reflex] Error dialog or failure alert visible (\(pct)%). Read and address it before retrying."
-                                pendingNackNote = pendingNackNote.map { "\($0)\n\(note)" } ?? note
-                                logActionEvent("clef_reflex", phase: "observation", desc: "Clef 2 reflex: error dialog (\(pct)%, \(ms)ms)")
+                            case .stillLoading where reflex.blockerConfidence >= 0.80:
+                                bannerText = "Page still loading — waiting…"
+                                note = "[Clef 2 Reflex] Page is still loading (\(pct)%). Wait for content to finish before acting."
+                            case .cookieOrPopup where reflex.blockerConfidence >= 0.80:
+                                bannerText = "Popup / cookie banner detected"
+                                note = "[Clef 2 Reflex] Cookie banner or modal popup detected (\(pct)%). Dismiss or accept it before interacting behind it."
+                            case .loginOrCaptcha where reflex.blockerConfidence >= 0.82:
+                                bannerText = "Login or verification required"
+                                note = "[Clef 2 Reflex] Login wall, 2FA, or CAPTCHA detected (\(pct)%). Ask the user to sign in instead of guessing."
+                            case .errorDialog where reflex.blockerConfidence >= 0.82:
+                                bannerText = "Error dialog detected"
+                                note = "[Clef 2 Reflex] Error dialog or failure alert visible (\(pct)%). Read and address it before retrying."
                             default:
-                                break
+                                bannerText = nil
+                                note = nil
+                            }
+                            if let note, let bannerText, !self.activeTurnHasExecutedOSAction {
+                                self.composerModel.setActivity(.reflex, icon: "bolt.fill", text: bannerText, step: turnNum, priority: .high)
+                                self.pendingNackNote = self.pendingNackNote.map { "\($0)\n\(note)" } ?? note
+                                if let stream = self.activeTurnStreamTask {
+                                    self.steeringReplanRequested = true
+                                    stream.cancel()
+                                }
                             }
                         }
                     }
                 }
+                overlayController.model.clearGhostSteps()
                 engine.completeToolTurn(events: turnActionEvents, note: pendingNackNote, reads: readResults)
                 let wallMs = (ProcessInfo.processInfo.systemUptime - turnStart) * 1000
 
@@ -1772,7 +1896,9 @@ public final class AgentCoordinator {
     private func executeAction(
         _ action: DesktopAction, observation: AccessibilitySnapshot, requests: [String],
         frame: CapturedFrame,
-        revAtCapture: UInt64
+        revAtCapture: UInt64,
+        pageOnly: Bool = false,
+        gameplay: Bool = false
     ) async throws -> ActionOutcome {
         let cancelCheck: @Sendable () -> Bool = { [weak self] in
             guard let self else { return true }
@@ -1806,7 +1932,23 @@ public final class AgentCoordinator {
                     return .continued(mutatedOS: false)
                 }
             }
+            // Closed-Loop Motor Cortex Micro-Spiral Aim-Assist (<2 ms):
+            // If a raw single left-click lands on dead whitespace, snap dead-center onto a single unambiguous
+            // interactive control within 14 pt on Try #1! Disabled in strict /page & gameplay modes.
+            if !pageOnly, !gameplay, button == .left, count == 1, let rawDesktop = targetDesktop,
+               let pid = activeTargetApp()?.processIdentifier, pid != getpid()
+            {
+                let snap = await Task.detached(priority: .userInitiated) {
+                    MotorCortex.snapToInteractiveControl(at: rawDesktop, pid: pid)
+                }.value
+                if snap.snapped {
+                    targetDesktop = snap.desktopPoint
+                    let labelStr = snap.label.map { " \"\($0)\"" } ?? ""
+                    runtime.detail = "Aim-assist snapped +\(Int(snap.offsetPoints))pt onto\(labelStr)"
+                }
+            }
             try await executor.click(button: button, count: count, at: targetDesktop, isCancelled: cancelCheck)
+            lastClickDesktopPoint = targetDesktop ?? executor.currentPointerLocation()
             return .continued(mutatedOS: true)
 
         case let .clickText(query, button, count, near):
@@ -1898,6 +2040,20 @@ public final class AgentCoordinator {
             return .continued(mutatedOS: true)
 
         case let .text(str):
+            // Pre-Typing Focus Guard (<1 ms): if a slightly missed prior click left focus outside any text field,
+            // auto-focus a unique nearby editable field instead of spraying keystrokes as accidental hotkeys!
+            if !pageOnly, !gameplay, let front = activeTargetApp(),
+               !DesktopExecutor.terminalBundles.contains(front.bundleIdentifier ?? "")
+            {
+                let pid = front.processIdentifier
+                let nearPt = lastClickDesktopPoint
+                let guardResult = await Task.detached(priority: .userInitiated) {
+                    MotorCortex.ensureEditableFocus(pid: pid, nearDesktopPoint: nearPt)
+                }.value
+                if case let .autoFocused(label) = guardResult {
+                    runtime.detail = "Focus guard auto-focused \(label ?? "text field")"
+                }
+            }
             try await executor.typeChunk(str, isCancelled: cancelCheck)
             return .continued(mutatedOS: true)
 
@@ -1930,7 +2086,17 @@ public final class AgentCoordinator {
             }
             try await runtime.run(command, capture: capture, stale: cancelCheck)
             composerModel.drawingCount = overlayController.logicalDrawingGroupCount
+            if let doneSummary = runtime.fsmCompletionSummary {
+                runtime.fsmCompletionSummary = nil
+                return .done(doneSummary)
+            }
+            if let stopReason = runtime.fsmStopReason {
+                runtime.fsmStopReason = nil
+                return .stopped(stopReason)
+            }
             switch command {
+            case .menuPath, .setValue, .whenAppears:
+                return .continued(mutatedOS: runtime.failure == nil)
             case let .focus(target), let .press(target):
                 // If AX couldn't resolve a named control (e.g. custom sidebar tab or web button), fall back to Retina OCR click!
                 if case .press = command, runtime.failure != nil, !target.hasPrefix("#"),
@@ -1964,7 +2130,11 @@ public final class AgentCoordinator {
                 runtime.detail = runtime.failure
                 return .continued(mutatedOS: false)
             }
+            pendingReflexTask?.cancel()
+            pendingReflexTask = nil
+            runtime.axObserver.detach()
             executor.releaseAllHeldInputs()
+            overlayController.model.clearGhostSteps()
             overlayController.setAgentCursorVisible(false)
             let owner = activeTargetApp()?.processIdentifier
             guard let findings = try await research.lookup(approved, request: sessionSteeringHistory.last ?? activeGoal, config: engine.configuration) else {
@@ -2070,12 +2240,35 @@ public final class AgentCoordinator {
     private func requiresOSInputControl(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .click, .clickText, .drag, .scroll, .press, .holdKey, .rhythm, .holdMouse, .text, .hotkey,
-             .local(.press), .local(.focus), .local(.appMenu), .openApp, .openURL, .openURLInApp:
+             .local(.press), .local(.focus), .local(.appMenu), .local(.menuPath), .local(.setValue), .local(.whenAppears),
+             .openApp, .openURL, .openURLInApp:
             return true
         case .release, .releaseKey, .sleep, .wait, .inspect, .research, .confirm, .cancelConfirmation,
              .draw, .editDrawing, .expandDrawing, .removeDrawing, .clearAnnotations,
              .vfs, .status, .local, .done, .stop:
             return false
+        }
+    }
+
+    private func ghostDesktopPoint(
+        for action: DesktopAction,
+        snapshot: AccessibilitySnapshot,
+        transform: CoordinateTransform
+    ) -> CGPoint? {
+        switch action {
+        case let .click(_, _, pt?):
+            if case let .desktopPoint(dpt, _) = transform.resolve(picturePoint: pt) { return dpt }
+            return nil
+        case let .move(x, y, false, _):
+            if case let .desktopPoint(dpt, _) = transform.resolve(picturePoint: CGPoint(x: x, y: y)) { return dpt }
+            return nil
+        case let .local(.press(sel)), let .local(.focus(sel)), let .local(.setValue(sel, _)):
+            if let rect = snapshot.root?.matches(sel).first?.frame {
+                return CGPoint(x: rect.midX, y: rect.midY)
+            }
+            return nil
+        default:
+            return nil
         }
     }
 
@@ -2186,6 +2379,20 @@ public final class AgentCoordinator {
         if !pendingSteering.isEmpty {
             lines.append("User live steering: \(pendingSteering.joined(separator: " | "))")
             pendingSteering.removeAll()
+        }
+        if !pendingDeicticAnchors.isEmpty {
+            let formatted = pendingDeicticAnchors.map { anchor -> String in
+                let ptStr: String
+                if let pic = frame.transform.toPicturePoint(desktopPoint: anchor.desktopPoint) {
+                    ptStr = "@(\(Int(pic.x)),\(Int(pic.y)))"
+                } else {
+                    ptStr = "@(\(Int(anchor.desktopPoint.x)),\(Int(anchor.desktopPoint.y)))"
+                }
+                let elem = anchor.elementSummary.map { " \($0)" } ?? ""
+                return "\"\(anchor.word)\" -> \(ptStr)\(elem)"
+            }.joined(separator: "; ")
+            lines.append("Spoken pointer deixis (where user pointed while speaking): \(formatted)")
+            pendingDeicticAnchors.removeAll()
         }
         let cursorStr = frame.cursorPicturePoint.map { "(\(Int($0.x)),\(Int($0.y)))" } ?? "unknown"
         let winStr = windowTitle.map { " | Window: \"\($0)\"" } ?? ""

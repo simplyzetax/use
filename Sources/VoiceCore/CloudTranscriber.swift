@@ -93,6 +93,14 @@ public final class VoiceAudioBuffer: @unchecked Sendable {
     private var lastVoiceUptime: Double = 0
     private var speechStartUptime: Double = 0
 
+    /// Returns `(speechStartUptime, lastVoiceUptime)` for temporal deictic alignment.
+    public func currentSpeechWindow() -> (start: Double, end: Double)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard speechStartUptime > 0, lastVoiceUptime >= speechStartUptime else { return nil }
+        return (speechStartUptime, lastVoiceUptime)
+    }
+
     public init() {}
 
     public func reset() {
@@ -164,9 +172,10 @@ public final class VoiceAudioBuffer: @unchecked Sendable {
             let silenceDuration = now - lastVoiceUptime
             let spokenDuration = lastVoiceUptime - speechStartUptime
             let hitLengthCap = recording.count >= maxUtteranceSamples
-            // Wait ~0.90 s of true acoustic silence (after >=0.22 s of speech) so natural thinking pauses
-            // never chop German or English sentences in half. Emit .speechEnded at most once per utterance!
-            if !speechEndEmitted && (hitLengthCap || (silenceDuration >= 0.90 && spokenDuration >= 0.22)) {
+            // Adaptive fast endpointing: after a solid >=1.0s spoken clause, commit at 0.52s of silence
+            // (cuts ~380ms dead air vs fixed 0.90s); shorter utterances keep a 0.78s grace pause.
+            let silenceCutoff: Double = spokenDuration >= 1.0 ? 0.52 : 0.78
+            if !speechEndEmitted && (hitLengthCap || (silenceDuration >= silenceCutoff && spokenDuration >= 0.22)) {
                 speechEndEmitted = true
                 return .speechEnded
             }

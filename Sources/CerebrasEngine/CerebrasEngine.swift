@@ -151,6 +151,8 @@ public struct EngineConfiguration: Sendable {
     public var lookahead = true
     public var clefReflexEnabled = true
     public var clefOpenRouterApiKey = ""
+    /// Tail-latency hedge delay (ms) for OpenRouter `.autoLatency` + `.fastest` runs (0 disables).
+    public var tailHedgeDelayMs: Int = 450
     var profile: ModelProfile?
     var capabilities: ModelProfile? {
         provider == .openRouter ? (profile ?? ModelProfile.known(model)) : nil
@@ -315,10 +317,13 @@ public enum SystemPromptBuilder {
             "- open_app APP_NAME          Launch or focus a macOS app (follow with `await app APP_NAME`).",
             "- open_url URL [in APP_NAME] Open a URL in the default browser (pass `in APP_NAME` only if asked).",
             "- app_menu EXACT_TITLE       Open a menu dialog from `Native app menu dialogs` (exact title incl. ellipsis) for host app/browser settings.",
+            "- menu \"Menu > Item\"         Invoke any macOS menu bar command directly in ~3ms without opening dropdowns (e.g. `menu \"File > Export as PDF…\"`).",
             "- hotkey NAME                macOS hotkey: spotlight, mission_control, space_left, space_right, focus_menu_bar, focus_dock, focus_next_window, show_desktop.",
             "- click [left|right|middle] [double|triple] [X,Y]",
             "- click_text [double|right] \"VISIBLE TEXT\" [near X,Y]   On-device Retina OCR dead-center click (pass `near X,Y` if duplicated).",
             "- activate #ID / focus #ID   Press or focus a target by Accessibility #ID or exact name. Prefer over raw coordinates.",
+            "- set_value #ID TEXT         Write a native field's value directly in ~1ms (bypasses click/select/type).",
+            "- when \"LABEL\" -> activate \"LABEL\" | focus \"LABEL\" | stop \"MSG\"   Event-driven Micro-FSM step: waits via AXObserver and fires locally in <3ms across panes with 0 cloud turns.",
             "- move X,Y [SPEED]           Move pointer to absolute X,Y (or +DX,-DY). Default speed: \(cursorSpeed.rawValue).",
             "- drag X1,Y1 X2,Y2           Smooth drag.",
             "- scroll DY[,DX] [X,Y]       Pixel scroll (negative DY scrolls down, positive DY scrolls up).",
@@ -453,7 +458,7 @@ public final class CerebrasEngine: @unchecked Sendable {
     private var pendingCalls: [[String: Any]] = []
     private var pendingReasoning: String = ""
     private var activeCapabilities = PromptCapabilities()
-    private var visual = VisualContext()
+    private var visual = VisualContext(maxRetainedCrops: 5)
 
     public convenience init(configuration: EngineConfiguration, session: URLSession? = nil) {
         self.init(configuration: configuration, session: session) { cli, prompt, image, model in
@@ -515,7 +520,7 @@ public final class CerebrasEngine: @unchecked Sendable {
         pendingCalls = []
         pendingReasoning = ""
         activeCapabilities = capabilities
-        visual = VisualContext()
+        visual = VisualContext(maxRetainedCrops: 5)
         turnCountInWindow = 0
         messages = [
             ["role": "system", "content": sys],
@@ -659,7 +664,8 @@ public final class CerebrasEngine: @unchecked Sendable {
         cacheKey: String,
         reasoningEffort: ReasoningEffort,
         includeDesktopTool: Bool = false,
-        readTools: Set<ReadTool> = []
+        readTools: Set<ReadTool> = [],
+        ignoreStickyUpstream: Bool = false
     ) throws -> URLRequest {
         let modelName = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? configuration.provider.defaultModel
@@ -716,7 +722,7 @@ public final class CerebrasEngine: @unchecked Sendable {
             let (stickyUpstream, ignoredUpstreams) = lock.withLock { (preferredUpstream, slowUpstreams.sorted()) }
             switch configuration.openRouterRouting {
             case .autoLatency:
-                if let stickyUpstream, !stickyUpstream.isEmpty {
+                if !ignoreStickyUpstream, let stickyUpstream, !stickyUpstream.isEmpty {
                     // Omit `sort: "latency"` once pinned so OpenRouter actually honors `order`
                     // (while keeping `allow_fallbacks` enabled by default if the upstream is down).
                     var provider: [String: Any] = ["order": [stickyUpstream]]
@@ -724,7 +730,11 @@ public final class CerebrasEngine: @unchecked Sendable {
                     body["provider"] = provider
                 } else {
                     var provider: [String: Any] = ["sort": "latency"]
-                    if !ignoredUpstreams.isEmpty { provider["ignore"] = ignoredUpstreams }
+                    var ignored = ignoredUpstreams
+                    if ignoreStickyUpstream, let stickyUpstream, !stickyUpstream.isEmpty, !ignored.contains(stickyUpstream) {
+                        ignored.append(stickyUpstream)
+                    }
+                    if !ignored.isEmpty { provider["ignore"] = ignored }
                     body["provider"] = provider
                 }
             case .cerebrasOnly:
@@ -836,10 +846,29 @@ public final class CerebrasEngine: @unchecked Sendable {
         )
 
         let tRequestStart = ProcessInfo.processInfo.systemUptime
-        let (bytes, response) = try await session.bytes(for: request)
-
-        guard let http = response as? HTTPURLResponse else {
-            throw EngineError.malformedStream("Non-HTTP response.")
+        let shouldHedge = configuration.provider == .openRouter
+            && configuration.openRouterRouting == .autoLatency
+            && configuration.speedTier == .fastest
+            && configuration.tailHedgeDelayMs > 0
+            && lock.withLock({ preferredUpstream != nil })
+        let hedgeRequest: URLRequest? = shouldHedge ? (try? buildRequest(
+            messages: payloadMessages,
+            cacheKey: cacheKey,
+            reasoningEffort: reasoningEffort,
+            includeDesktopTool: configuration.usesNativeDesktopTool,
+            readTools: enabledReads,
+            ignoreStickyUpstream: true
+        )) : nil
+        let raceWinner = try await HedgedStreamRace.open(
+            session: session,
+            primary: request,
+            hedgeDelayMs: hedgeRequest != nil ? configuration.tailHedgeDelayMs : 0,
+            makeHedge: { hedgeRequest }
+        )
+        let bytes = raceWinner.bytes
+        let http = raceWinner.response
+        if raceWinner.usedHedge {
+            lock.withLock { preferredUpstream = nil }
         }
         guard (200..<300).contains(http.statusCode) else {
             var errText = ""

@@ -173,6 +173,8 @@ public final class VoiceController: ObservableObject {
     public var onBargeInDetected: (() -> Void)?
     public var onPartialTranscript: ((String) -> Void)?
     public var onFinalUtterance: ((String) -> Void)?
+    /// Fired alongside `onFinalUtterance` with the acoustic speech window `(startUptime, endUptime)` for temporal deixis.
+    public var onFinalUtteranceWindow: ((String, Double, Double) -> Void)?
 
     private var audioEngine = AVAudioEngine()
     private let requestBox = VoiceRequestBox()
@@ -473,6 +475,10 @@ public final class VoiceController: ObservableObject {
         endpointTimer?.invalidate()
         endpointTimer = nil
         let localText = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let speechWindow = audioBuffer.currentSpeechWindow()
+        let fallbackEnd = ProcessInfo.processInfo.systemUptime
+        let utteranceStart = speechWindow?.start ?? max(0, fallbackEnd - 1.2)
+        let utteranceEnd = speechWindow?.end ?? fallbackEnd
         let wavData = audioBuffer.drainWAVIfSubstantial()
         liveTranscript = ""
         isSpeaking = false
@@ -504,31 +510,32 @@ public final class VoiceController: ObservableObject {
                     guard let self else { return }
                     let finalText = Self.isWhisperNoiseHallucination(cloudText, model: cfg.model, wavByteCount: wavData.count) ? "" : cloudText
                     if !finalText.isEmpty {
-                        self.deliverFinalUtterance(finalText)
+                        self.deliverFinalUtterance(finalText, startUptime: utteranceStart, endUptime: utteranceEnd)
                     } else if !localText.isEmpty {
-                        self.deliverFinalUtterance(localText)
+                        self.deliverFinalUtterance(localText, startUptime: utteranceStart, endUptime: utteranceEnd)
                     }
                 } catch {
                     guard let self else { return }
                     if !localText.isEmpty {
-                        self.deliverFinalUtterance(localText)
+                        self.deliverFinalUtterance(localText, startUptime: utteranceStart, endUptime: utteranceEnd)
                     } else {
                         self.lastError = error.localizedDescription
                     }
                 }
             }
         } else if !localText.isEmpty {
-            deliverFinalUtterance(localText)
+            deliverFinalUtterance(localText, startUptime: utteranceStart, endUptime: utteranceEnd)
         }
     }
 
-    private func deliverFinalUtterance(_ text: String) {
+    private func deliverFinalUtterance(_ text: String, startUptime: Double, endUptime: Double) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         showSentBadge(trimmed)
         if VoiceIntent.classifyFinal(trimmed) == .stop {
             onVoiceStop?()
         } else {
+            onFinalUtteranceWindow?(trimmed, startUptime, endUptime)
             onFinalUtterance?(trimmed)
         }
     }

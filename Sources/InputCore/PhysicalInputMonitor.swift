@@ -32,11 +32,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         public let resumeAfter: Double
         public let lastActivity: Activity?
         public let isQuiet: Bool
+        public let lastPointerLocation: CGPoint?
     }
 
     public var quietPeriods: QuietPeriods
     public var onInterruption: (@Sendable (Activity, UInt64) -> Void)?
     public var onEmergencyDoubleEscape: (@Sendable () -> Void)?
+    public var onPhysicalPointerSample: (@Sendable (CGPoint, Double) -> Void)?
 
     private let lock = NSLock()
     private var eventTap: CFMachPort?
@@ -153,7 +155,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             pictureRequiredAfter: pictureRequiredAfter,
             resumeAfter: resumeAfter,
             lastActivity: lastActivity,
-            isQuiet: now >= resumeAfter
+            isQuiet: now >= resumeAfter,
+            lastPointerLocation: lastPointerLocation
         )
     }
 
@@ -232,14 +235,22 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             recordExternalInterruption(.keyboard)
 
         case .leftMouseDown, .rightMouseDown, .leftMouseDragged, .scrollWheel:
+            let loc = event.location
+            let sampleCb = lock.withLock { () -> (@Sendable (CGPoint, Double) -> Void)? in
+                lastPointerLocation = loc
+                return onPhysicalPointerSample
+            }
+            sampleCb?(loc, now)
             recordExternalInterruption(.click)
 
         case .mouseMoved:
             let loc = event.location
-            lock.lock()
-            let prev = lastPointerLocation
-            lastPointerLocation = loc
-            lock.unlock()
+            let (prev, sampleCb) = lock.withLock { () -> (CGPoint?, (@Sendable (CGPoint, Double) -> Void)?) in
+                let p = lastPointerLocation
+                lastPointerLocation = loc
+                return (p, onPhysicalPointerSample)
+            }
+            sampleCb?(loc, now)
             // Require >6 pt physical displacement to avoid micro-jitter false triggers
             if let prev, hypot(loc.x - prev.x, loc.y - prev.y) >= 6.0 {
                 recordExternalInterruption(.pointer)

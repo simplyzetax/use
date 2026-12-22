@@ -61,6 +61,24 @@ public struct CursorTrailNode: Identifiable, Sendable {
     public let timestamp: Double
 }
 
+/// Preview breadcrumb rendered along the planned upcoming trajectory ("Ghost Future" overlay)
+/// so extreme Fastest-tier speed feels calm, transparent, and legible in real time.
+public struct GhostTrajectoryStep: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let point: CGPoint // Global desktop points (top-left origin)
+    public let label: String
+    public let stepNumber: Int
+    public var completed: Bool
+
+    public init(id: String, point: CGPoint, label: String, stepNumber: Int, completed: Bool = false) {
+        self.id = id
+        self.point = point
+        self.label = label
+        self.stepNumber = stepNumber
+        self.completed = completed
+    }
+}
+
 @MainActor
 public final class ScreenOverlayModel: ObservableObject {
     @Published public var agentCursorLocation: CGPoint?
@@ -70,6 +88,7 @@ public final class ScreenOverlayModel: ObservableObject {
     @Published public var agentStatusTag: String?
     @Published public var isAgentActive: Bool = false
     @Published public var ripples: [ClickRippleEvent] = []
+    @Published public var ghostSteps: [GhostTrajectoryStep] = []
     @Published public var hiddenPins: Set<String> = []
     @Published public var drawings: [DrawingSpec] = []
     @Published public var userOffsets: [String: CGSize] = [:]
@@ -127,6 +146,34 @@ public final class ScreenOverlayModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 450_000_000)
             self?.ripples.removeAll { $0.id == ev.id }
         }
+    }
+
+    public func pushGhostStep(id: String, desktopPoint: CGPoint, label: String) {
+        if let idx = ghostSteps.firstIndex(where: { $0.id == id }) {
+            ghostSteps[idx] = GhostTrajectoryStep(
+                id: id,
+                point: desktopPoint,
+                label: label,
+                stepNumber: ghostSteps[idx].stepNumber,
+                completed: ghostSteps[idx].completed
+            )
+            return
+        }
+        let nextNum = (ghostSteps.last?.stepNumber ?? 0) + 1
+        ghostSteps.append(GhostTrajectoryStep(id: id, point: desktopPoint, label: label, stepNumber: nextNum))
+        if ghostSteps.count > 6 {
+            ghostSteps.removeFirst(ghostSteps.count - 6)
+        }
+    }
+
+    public func markGhostStepCompleted(id: String) {
+        if let idx = ghostSteps.firstIndex(where: { $0.id == id }) {
+            ghostSteps[idx].completed = true
+        }
+    }
+
+    public func clearGhostSteps() {
+        ghostSteps.removeAll()
     }
 
     public func addDrawing(_ spec: DrawingSpec, transform: CoordinateTransform?) {
@@ -541,6 +588,7 @@ public final class ScreenOverlayController {
         } else {
             cursorHider.restoreForUser()
             model.cursorTrail.removeAll()
+            model.ghostSteps.removeAll()
             model.agentCursorVelocity = .zero
             hideOverlayIfEmpty()
         }
@@ -819,6 +867,22 @@ private struct DesktopCanvasOverlayView: View {
                 let localPt = toLocalPoint(desktopPoint: ripple.point)
                 RippleCircleView(color: ripple.button == .right ? .orange : .cyan)
                     .position(localPt)
+            }
+
+            // Ghost Future Trajectory Overlay (faint translucent arcs & numbered intent nodes ahead of cursor!)
+            if model.isAgentActive, !model.ghostSteps.isEmpty {
+                GhostTrajectoryLayer(
+                    cursorLocation: model.agentCursorLocation.map { toLocalPoint(desktopPoint: $0) },
+                    steps: model.ghostSteps.map { step in
+                        GhostTrajectoryStep(
+                            id: step.id,
+                            point: toLocalPoint(desktopPoint: step.point),
+                            label: step.label,
+                            stepNumber: step.stepNumber,
+                            completed: step.completed
+                        )
+                    }
+                )
             }
 
             // Skydive-Style Custom Animated Agent Cursor (replaces hidden system cursor!)
@@ -1264,6 +1328,54 @@ private struct RippleCircleView: View {
                     expanded = true
                 }
             }
+    }
+}
+
+private struct GhostTrajectoryLayer: View {
+    let cursorLocation: CGPoint?
+    let steps: [GhostTrajectoryStep]
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Canvas { ctx, _ in
+                var anchors: [CGPoint] = []
+                if let cursorLocation { anchors.append(cursorLocation) }
+                anchors.append(contentsOf: steps.filter { !$0.completed }.map(\.point))
+                guard anchors.count >= 2 else { return }
+                for i in 1..<anchors.count {
+                    let a = anchors[i - 1], b = anchors[i]
+                    let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - min(28, hypot(b.x - a.x, b.y - a.y) * 0.12))
+                    var curve = Path()
+                    curve.move(to: a)
+                    curve.addQuadCurve(to: b, control: mid)
+                    ctx.stroke(
+                        curve,
+                        with: .color(Color.cyan.opacity(0.32)),
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [5, 5])
+                    )
+                }
+            }
+            ForEach(steps.filter { !$0.completed }) { step in
+                HStack(spacing: 4) {
+                    Text("\(step.stepNumber)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .frame(width: 16, height: 16)
+                        .background(Circle().fill(Color.cyan.opacity(0.85)))
+                    if !step.label.isEmpty {
+                        Text(step.label)
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.black.opacity(0.58)))
+                .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.45), lineWidth: 0.8))
+                .position(x: step.point.x, y: max(18, step.point.y - 20))
+            }
+        }
     }
 }
 
