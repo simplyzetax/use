@@ -147,12 +147,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public var configuration: Configuration
+    private static let sRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private let ciContext: CIContext
     private let sampleQueue = DispatchQueue(label: "ai.use.capture.samples", qos: .userInteractive)
     private let lock = NSLock()
 
     private var activeStream: SCStream?
     private var activeDisplayID: CGDirectDisplayID?
+    private var excludedOverlayPIDs: Set<pid_t> = []
     private var peekedDisplayID: CGDirectDisplayID?
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestSampleTime: Double = 0
@@ -214,31 +216,108 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return fresh
     }
 
+    /// Identifies fullscreen high-layer untitled overlay windows (e.g. XDR/EDR brightness boosters
+    /// like Lumen, Vivid, BetterDisplay, BrightIntosh, Lunar) whose HDR Metal shaders sit at
+    /// `kCGScreenSaverWindowLevel` (1000+) and blow out SDR ScreenCaptureKit frames to pure white.
+    public static func isFullscreenVisualFilterOverlay(
+        windowLayer: Int,
+        frame: CGRect,
+        title: String?,
+        isOnScreen: Bool,
+        bundleID: String?,
+        displayBounds: CGRect
+    ) -> Bool {
+        guard isOnScreen else { return false }
+        // kCGScreenSaverWindowLevel = 1000; normal windows are 0, Dock is 20, Menu bar is 24.
+        guard windowLayer >= 1000 else { return false }
+        // Never exclude Apple system overlays (WindowServer, ScreenSaverEngine, LoginWindow, etc.)
+        if let bundleID, bundleID.hasPrefix("com.apple.") { return false }
+        // Fullscreen EDR/gamma filter shaders are untitled click-through windows.
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
+        let overlap = frame.intersection(displayBounds)
+        guard !overlap.isNull, !overlap.isEmpty else { return false }
+        let coverage = (overlap.width * overlap.height) / (displayBounds.width * displayBounds.height)
+        return coverage >= 0.92
+    }
+
+    private func contentFilter(
+        for scDisplay: SCDisplay,
+        in content: SCShareableContent
+    ) -> (filter: SCContentFilter, overlayPIDs: Set<pid_t>) {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let displayBounds = CGDisplayBounds(scDisplay.displayID)
+
+        var overlayPIDs = Set<pid_t>()
+        for window in content.windows {
+            guard let app = window.owningApplication, app.processID != myPID else { continue }
+            if Self.isFullscreenVisualFilterOverlay(
+                windowLayer: window.windowLayer,
+                frame: window.frame,
+                title: window.title,
+                isOnScreen: window.isOnScreen,
+                bundleID: app.bundleIdentifier,
+                displayBounds: displayBounds
+            ) {
+                overlayPIDs.insert(app.processID)
+            }
+        }
+
+        let excludedApps = content.applications.filter { app in
+            if !configuration.includeOwnUI && app.processID == myPID { return true }
+            return overlayPIDs.contains(app.processID)
+        }
+        // Keep normal (< 1000 layer) UI windows of brightness apps visible (e.g. their settings or menu popovers)
+        // while excluding their fullscreen layer >= 1000 HDR/EDR shader overlay!
+        let exceptedWindows = content.windows.filter { window in
+            guard let pid = window.owningApplication?.processID,
+                  pid != myPID,
+                  overlayPIDs.contains(pid)
+            else { return false }
+            return window.windowLayer < 1000
+        }
+
+        let filter = SCContentFilter(
+            display: scDisplay,
+            excludingApplications: excludedApps,
+            exceptingWindows: exceptedWindows
+        )
+        return (filter, overlayPIDs)
+    }
+
     /// Starts (or switches) the warm ScreenCaptureKit stream on the target display.
     public func ensureWarmStream(for targetDisplayID: CGDirectDisplayID? = nil) async throws {
-        if let targetDisplayID, lock.withLock({ activeStream != nil && activeDisplayID == targetDisplayID }) { return }
         let content = try await shareableContent()
+        try await ensureWarmStream(for: targetDisplayID, content: content)
+    }
+
+    private func ensureWarmStream(for targetDisplayID: CGDirectDisplayID?, content: SCShareableContent) async throws {
         guard !content.displays.isEmpty else { throw CaptureError.noDisplaysAvailable }
 
         let desiredID = targetDisplayID ?? currentTargetDisplayID(from: content.displays)
-        let alreadyRunning = lock.withLock { activeStream != nil && activeDisplayID == desiredID }
-        if alreadyRunning { return }
-
-        await stopStream()
-
         guard let scDisplay = content.displays.first(where: { $0.displayID == desiredID }) ?? content.displays.first else {
             throw CaptureError.noDisplaysAvailable
         }
 
-        let excludedApps: [SCRunningApplication]
-        if configuration.includeOwnUI {
-            excludedApps = []
-        } else {
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            excludedApps = content.applications.filter { $0.processID == myPID }
+        let (filter, overlayPIDs) = contentFilter(for: scDisplay, in: content)
+        let runningState = lock.withLock { () -> (stream: SCStream, prevOverlays: Set<pid_t>)? in
+            guard let s = activeStream, activeDisplayID == scDisplay.displayID else { return nil }
+            return (s, excludedOverlayPIDs)
+        }
+        if let runningState {
+            if runningState.prevOverlays != overlayPIDs {
+                try? await runningState.stream.updateContentFilter(filter)
+                lock.withLock {
+                    if activeStream === runningState.stream {
+                        excludedOverlayPIDs = overlayPIDs
+                    }
+                }
+            }
+            return
         }
 
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        await stopStream()
+
         let streamConfig = SCStreamConfiguration()
         let scaled = scaledDimensions(width: CGFloat(scDisplay.width), height: CGFloat(scDisplay.height), maxLongEdge: configuration.maxLongEdge)
         streamConfig.width = Int(scaled.width)
@@ -246,6 +325,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, configuration.streamFPS)))
         streamConfig.queueDepth = 3
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.captureDynamicRange = .SDR
+        streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.showsCursor = configuration.compositeCursor
 
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
@@ -253,12 +334,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         lock.withLock {
             activeStream = stream
             activeDisplayID = scDisplay.displayID
+            excludedOverlayPIDs = overlayPIDs
             latestPixelBuffer = nil
             accumulatedNormalizedDirtyRect = .null
             hasObservedDirtyRects = false
         }
         do { try await stream.startCapture() } catch {
-            lock.withLock { if activeStream === stream { activeStream = nil; activeDisplayID = nil } }
+            lock.withLock { if activeStream === stream { activeStream = nil; activeDisplayID = nil; excludedOverlayPIDs = [] } }
             throw error
         }
     }
@@ -268,6 +350,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let s = activeStream
             activeStream = nil
             activeDisplayID = nil
+            excludedOverlayPIDs = []
             latestPixelBuffer = nil
             accumulatedNormalizedDirtyRect = .null
             hasObservedDirtyRects = false
@@ -362,6 +445,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if activeStream === stream {
             activeStream = nil
             activeDisplayID = nil
+            excludedOverlayPIDs = []
             latestPixelBuffer = nil
             accumulatedNormalizedDirtyRect = .null
             hasObservedDirtyRects = false
@@ -559,7 +643,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
         let targetID = lock.withLock { peekedDisplayID ?? mouseDisplayID }
 
-        try await ensureWarmStream(for: targetID)
+        try await ensureWarmStream(for: targetID, content: content)
 
         // Wait up to 180ms for first warm buffer if stream just started
         var buffer: CVPixelBuffer?
@@ -575,7 +659,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let mainCGImage: CGImage
         if let pb = buffer {
             let ciImg = CIImage(cvPixelBuffer: pb)
-            guard let cg = ciContext.createCGImage(ciImg, from: ciImg.extent) else {
+            guard let cg = ciContext.createCGImage(ciImg, from: ciImg.extent, format: .RGBA8, colorSpace: Self.sRGBColorSpace) else {
                 throw CaptureError.captureFailed("Failed to materialize CVPixelBuffer.")
             }
             mainCGImage = cg
@@ -584,13 +668,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard let scDisplay = content.displays.first(where: { $0.displayID == targetID }) ?? content.displays.first else {
                 throw CaptureError.noDisplaysAvailable
             }
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            let excludedApps = configuration.includeOwnUI ? [] : content.applications.filter { $0.processID == myPID }
-            let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let (filter, _) = contentFilter(for: scDisplay, in: content)
             let cfg = SCStreamConfiguration()
             let scaled = scaledDimensions(width: CGFloat(scDisplay.width), height: CGFloat(scDisplay.height), maxLongEdge: configuration.maxLongEdge)
             cfg.width = Int(scaled.width)
             cfg.height = Int(scaled.height)
+            cfg.captureDynamicRange = .SDR
+            cfg.colorSpaceName = CGColorSpace.sRGB
             cfg.showsCursor = configuration.compositeCursor
             mainCGImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         }
@@ -620,9 +704,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let composited = await compositeMultiMonitor(
                 mainImage: mainCGImage,
                 primaryDisplay: targetDisplay,
-                allDisplays: content.displays,
-                mouseDisplayID: mouseDisplayID,
-                excludedApps: configuration.includeOwnUI ? [] : content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+                content: content,
+                mouseDisplayID: mouseDisplayID
             )
             finalImage = composited.image
             transform = composited.transform
@@ -682,10 +765,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func compositeMultiMonitor(
         mainImage: CGImage,
         primaryDisplay: SCDisplay,
-        allDisplays: [SCDisplay],
-        mouseDisplayID: CGDirectDisplayID,
-        excludedApps: [SCRunningApplication]
+        content: SCShareableContent,
+        mouseDisplayID: CGDirectDisplayID
     ) async -> (image: CGImage, transform: CoordinateTransform, summary: String) {
+        let allDisplays = content.displays
         let mainW = CGFloat(mainImage.width)
         let mainH = CGFloat(mainImage.height)
         let stripH: CGFloat = 128
@@ -702,17 +785,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             let cached = lock.withLock { thumbnailCache[disp.displayID] }
             if cached == nil || (now - (cached?.timestamp ?? 0)) > 4.0 {
-                let filter = SCContentFilter(display: disp, excludingApplications: excludedApps, exceptingWindows: [])
+                let (filter, _) = contentFilter(for: disp, in: content)
                 let cfg = SCStreamConfiguration()
                 cfg.width = 240
                 cfg.height = max(120, Int(240.0 * CGFloat(disp.height) / max(1, CGFloat(disp.width))))
+                cfg.captureDynamicRange = .SDR
+                cfg.colorSpaceName = CGColorSpace.sRGB
                 if let thumb = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
                     lock.withLock { thumbnailCache[disp.displayID] = (thumb, now) }
                 }
             }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = Self.sRGBColorSpace
         guard let ctx = CGContext(
             data: nil,
             width: Int(totalW),

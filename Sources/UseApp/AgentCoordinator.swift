@@ -564,6 +564,8 @@ public final class AgentCoordinator {
         var singleToolFallback = Set<String>()
         var textFallback = Set<String>()
         var emptyNative = Set<String>()
+        var sawSuccessfulNativeToolTurn = false
+        var consecutiveTransientStreamErrors = 0
         var recoveryUnavailable = false
         var sawLoop = false
         var lastClickPicturePoint: CGPoint?
@@ -1046,6 +1048,8 @@ public final class AgentCoordinator {
                 var observedPID = targetApp?.processIdentifier
                 var sawAnyAction = false
                 var interruptedMidBurst = false
+                var burstGuard = BurstLoopGuard()
+                var burstGuardTripped = false
                 var streamedDoneCommandIDs: Set<String> = []
                 var streamedDoneBuffer: String = ""
                 var turnFailed = false
@@ -1244,6 +1248,15 @@ public final class AgentCoordinator {
                             executor.releaseAllHeldInputs()
                             pendingNackNote = "Skipped \(action.shortDescription): user intervened."
                             logActionEvent(update.commandID, phase: "nacked", desc: action.shortDescription, detail: pendingNackNote)
+                            break
+                        }
+
+                        if !gameplay, let loopReason = burstGuard.recordAndCheck(action) {
+                            burstGuardTripped = true
+                            streamTask.cancel()
+                            executor.releaseAllHeldInputs()
+                            runtime.failure = "Stopped repetitive action burst: \(loopReason) Reassess the current screen and emit at most 1–5 distinct steps."
+                            logActionEvent(update.commandID, phase: "blocked", desc: action.shortDescription, detail: loopReason)
                             break
                         }
 
@@ -1508,6 +1521,51 @@ public final class AgentCoordinator {
                     continue
                 }
 
+                // If our intra-turn BurstLoopGuard aborted a runaway repetition/oscillation burst,
+                // swallow our own stream cancellation so we cleanly recover on the next turn instead of terminating.
+                if burstGuardTripped {
+                    recorder.invalidate()
+                    lookahead.invalidate()
+                    let partial = try? await streamTask.value
+                    let note = runtime.failure ?? "Stopped repetitive action burst."
+                    lastFailure = note
+                    pendingNackNote = note
+                    evidence.record(inputs: inputs, failure: true, refused: false, research: false)
+                    engine.completeToolTurn(events: turnActionEvents, note: note)
+                    traceRecorder.recordTurn(RecordedTurnTrace(
+                        turnIndex: turn,
+                        startedAtISO: turnStartISO,
+                        appName: axSnap.appName,
+                        bundleID: axSnap.bundleID ?? "unknown",
+                        windowTitle: axSnap.windowTitle,
+                        pictureWidth: Int(frame.pictureSize.width),
+                        pictureHeight: Int(frame.pictureSize.height),
+                        cursorPictureX: frame.cursorPicturePoint.map { Int($0.x) },
+                        cursorPictureY: frame.cursorPicturePoint.map { Int($0.y) },
+                        screenshotFilename: screenshotFile,
+                        observationText: obsText,
+                        rawAssistantContent: partial?.rawAssistantText ?? "",
+                        rawAssistantReasoning: partial?.reasoningText ?? "",
+                        actions: turnActionEvents,
+                        interruptedByUser: false,
+                        nackNote: note,
+                        errorMessage: turnErrorMsg,
+                        telemetry: nil
+                    ))
+                    progress.record(failed: true, loop: true, acted: didExecuteOSAction, evidence: false)
+                    consecutiveFailures = progress.failures
+                    if progress.stalled {
+                        let message = "Ich habe eine wiederholte Klick-/Aktionsschleife erkannt und die Steuerung gestoppt."
+                        finalTraceStatus = "stalled"
+                        finalTraceResponse = message
+                        composerModel.responseText = message
+                        composerModel.statusText = "Angehalten"
+                        if let id = sessionTaskID { memoryStore.finishTask(id: id, state: "stopped", outcome: message) }
+                        return
+                    }
+                    continue
+                }
+
                 let streamResult: TurnStreamResult
                 do {
                     streamResult = try await streamTask.value
@@ -1549,11 +1607,27 @@ public final class AgentCoordinator {
                             pendingNackNote = "Recovery model unavailable. Reassess the current state."
                             continue
                         }
+                        let isTransientTruncation: Bool
                         let unsupported: Bool
                         switch error {
-                        case EngineError.malformedStream: unsupported = true
-                        case EngineError.httpError(_, let code, _): unsupported = [400,404,422].contains(code)
-                        default: unsupported = false
+                        case let EngineError.malformedStream(detail):
+                            let lowered = detail.lowercased()
+                            let transientDetail = lowered.contains("incomplete") || lowered.contains("provider stream failed") || lowered.contains("non-http")
+                            isTransientTruncation = transientDetail || sawSuccessfulNativeToolTurn
+                            unsupported = !isTransientTruncation
+                        case EngineError.httpError(_, let code, _):
+                            isTransientTruncation = false
+                            unsupported = [400, 404, 422].contains(code)
+                        default:
+                            isTransientTruncation = false
+                            unsupported = false
+                        }
+                        if isTransientTruncation && consecutiveTransientStreamErrors < 2 {
+                            consecutiveTransientStreamErrors += 1
+                            progress.record(failed: true, loop: false, acted: false, evidence: false)
+                            consecutiveFailures = progress.failures
+                            pendingNackNote = "Previous response was truncated before finishing. Keep reasoning concise and emit 1–3 concrete steps."
+                            continue
                         }
                         if primary.desktopProtocol == .automatic, engine.configuration.usesNativeDesktopTool, unsupported {
                             textFallback.insert(selected)
@@ -1563,7 +1637,11 @@ public final class AgentCoordinator {
                     }
                     throw error
                 }
+                consecutiveTransientStreamErrors = 0
                 let readResults = streamResult.readResults
+                if engine.configuration.usesNativeDesktopTool && (sawAnyAction || !readResults.isEmpty) {
+                    sawSuccessfulNativeToolTurn = true
+                }
                 let receivedWebEvidence = readResults.contains { $0.status == .success && $0.call.operation.remote }
                 if !readResults.isEmpty {
                     sawAnyAction = true
@@ -1842,7 +1920,7 @@ public final class AgentCoordinator {
                         composerModel.orbState = .idle
                         return
                     }
-                    if engine.configuration.usesNativeDesktopTool && primary.desktopProtocol == .automatic && !emptyNative.insert(selected).inserted {
+                    if !sawSuccessfulNativeToolTurn && engine.configuration.usesNativeDesktopTool && primary.desktopProtocol == .automatic && !emptyNative.insert(selected).inserted {
                         textFallback.insert(selected)
                     }
                     if looksLikeRawToolMarkup {

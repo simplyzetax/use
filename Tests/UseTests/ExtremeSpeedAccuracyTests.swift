@@ -335,4 +335,100 @@ final class ExtremeSpeedAccuracyTests: XCTestCase {
         XCTAssertEqual(library.bestSuggestion(for: "Please open Notes", bundle: nil)?.id, skill.id)
         XCTAssertNil(library.bestSuggestion(for: "Open Notes and delete everything", bundle: nil))
     }
+
+    func testBurstLoopGuardAbortsAlternatingClickLoopsAndCapsRunawayBursts() {
+        // Exact Excalidraw Turn 21 regression: alternating `click 567,48` / `click 28,82`
+        var altGuard = BurstLoopGuard()
+        let a = DesktopAction.click(button: .left, count: 1, point: CGPoint(x: 567, y: 48))
+        let b = DesktopAction.click(button: .left, count: 1, point: CGPoint(x: 28, y: 82))
+        XCTAssertNil(altGuard.recordAndCheck(.status("Zeichne Baum")))
+        XCTAssertNil(altGuard.recordAndCheck(a))
+        XCTAssertNil(altGuard.recordAndCheck(b))
+        XCTAssertNil(altGuard.recordAndCheck(a))
+        XCTAssertNil(altGuard.recordAndCheck(b))
+        let altTrip = altGuard.recordAndCheck(a)
+        XCTAssertNotNil(altTrip, "Period-2 oscillation A,B,A,B,A must abort immediately")
+
+        // Period-1 repeated click must abort on the 3rd identical click
+        var repeatGuard = BurstLoopGuard()
+        XCTAssertNil(repeatGuard.recordAndCheck(a))
+        XCTAssertNil(repeatGuard.recordAndCheck(a))
+        XCTAssertNotNil(repeatGuard.recordAndCheck(a), "3rd identical click in one burst must abort")
+
+        // Legitimate sequences: 5x press cmd+z, distinct steps, and many passive status/wait actions stay allowed
+        var legitGuard = BurstLoopGuard()
+        for _ in 0..<5 {
+            XCTAssertNil(legitGuard.recordAndCheck(.press(keys: ["cmd", "z"])))
+        }
+        XCTAssertNotNil(legitGuard.recordAndCheck(.press(keys: ["cmd", "z"])), "6th identical press must abort")
+
+        var capGuard = BurstLoopGuard(maxOSActionsPerTurn: 6)
+        for i in 0..<20 {
+            XCTAssertNil(capGuard.recordAndCheck(.status("Step \(i)")))
+        }
+        for i in 0..<6 {
+            XCTAssertNil(capGuard.recordAndCheck(.click(button: .left, count: 1, point: CGPoint(x: 40 + i * 40, y: 120))))
+        }
+        XCTAssertNotNil(capGuard.recordAndCheck(.click(button: .left, count: 1, point: CGPoint(x: 500, y: 500))),
+                        "OS action past maxOSActionsPerTurn must abort")
+    }
+
+    func testDynamicTokenBudgetScalesWithReasoningEffort() throws {
+        XCTAssertEqual(CerebrasEngine.tokenBudget(for: .none), 2048)
+        XCTAssertEqual(CerebrasEngine.tokenBudget(for: .low), 2048)
+        XCTAssertEqual(CerebrasEngine.tokenBudget(for: .medium), 3072)
+        XCTAssertEqual(CerebrasEngine.tokenBudget(for: .high), 4096)
+
+        var cfg = EngineConfiguration(provider: .openRouter)
+        cfg.apiKey = "test-key"
+        let engine = CerebrasEngine(configuration: cfg)
+        let req = try engine.buildRequest(
+            messages: [["role": "user", "content": "hi"]],
+            cacheKey: "k",
+            reasoningEffort: .high,
+            includeDesktopTool: true
+        )
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["max_tokens"] as? Int, 4096)
+    }
+
+    func testFullscreenVisualFilterOverlayDetectionExcludesLumenButNotNormalWindows() {
+        let display = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        // Lumen / Vivid / BetterDisplay fullscreen EDR brightness shader at kCGScreenSaverWindowLevel (1000)
+        XCTAssertTrue(ScreenCaptureManager.isFullscreenVisualFilterOverlay(
+            windowLayer: 1000,
+            frame: display,
+            title: "",
+            isOnScreen: true,
+            bundleID: "dev.finnernzerhoff.Lumen",
+            displayBounds: display
+        ))
+        // Normal settings window of Lumen (layer 0) stays visible
+        XCTAssertFalse(ScreenCaptureManager.isFullscreenVisualFilterOverlay(
+            windowLayer: 0,
+            frame: CGRect(x: 400, y: 200, width: 520, height: 420),
+            title: "Lumen Settings",
+            isOnScreen: true,
+            bundleID: "dev.finnernzerhoff.Lumen",
+            displayBounds: display
+        ))
+        // Fullscreen normal browser/app window (layer 0) stays visible
+        XCTAssertFalse(ScreenCaptureManager.isFullscreenVisualFilterOverlay(
+            windowLayer: 0,
+            frame: display,
+            title: "Excalidraw",
+            isOnScreen: true,
+            bundleID: "com.google.Chrome",
+            displayBounds: display
+        ))
+        // Apple system windows stay untouched
+        XCTAssertFalse(ScreenCaptureManager.isFullscreenVisualFilterOverlay(
+            windowLayer: 1000,
+            frame: display,
+            title: nil,
+            isOnScreen: true,
+            bundleID: "com.apple.ScreenSaver.Engine",
+            displayBounds: display
+        ))
+    }
 }

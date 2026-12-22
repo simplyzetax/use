@@ -658,6 +658,16 @@ public final class CerebrasEngine: @unchecked Sendable {
         ]
     }
 
+    /// Scales completion token budget with reasoning effort so medium/high-effort turns
+    /// do not exhaust `max_tokens` inside reasoning before emitting the `desktop_actions` tool call.
+    public static func tokenBudget(for effort: ReasoningEffort) -> Int {
+        switch effort {
+        case .none, .low: return 2048
+        case .medium: return 3072
+        case .high: return 4096
+        }
+    }
+
     /// Builds the provider-specific URLRequest & JSON body (exposed internally/publicly for testing).
     public func buildRequest(
         messages payloadMessages: [[String: Any]],
@@ -698,9 +708,10 @@ public final class CerebrasEngine: @unchecked Sendable {
             body["tools"] = tools
         }
 
+        let maxTokens = Self.tokenBudget(for: reasoningEffort)
         switch configuration.provider {
         case .cerebras:
-            body["max_completion_tokens"] = 2048
+            body["max_completion_tokens"] = maxTokens
             // Inkling 2 Small with `effort: "none"` leaks reasoning into `content` and emits broken tool args;
             // with `effort: "low"` + `reasoning_format: "parsed"` + `desktop_actions` tool it uses only ~25 thinking tokens (~15ms) and hits ~90% prompt cache!
             let effectiveEffort: ReasoningEffort = (attachDesktopTool && reasoningEffort == .none) ? .low : reasoningEffort
@@ -710,7 +721,7 @@ public final class CerebrasEngine: @unchecked Sendable {
             }
             body["prompt_cache_key"] = cacheKey
         case .openRouter:
-            body["max_tokens"] = 2048
+            body["max_tokens"] = maxTokens
             if let profile = configuration.capabilities {
                 if let resolved = profile.resolve(reasoningEffort) {
                     body["reasoning"] = ["effort": resolved]
@@ -754,7 +765,7 @@ public final class CerebrasEngine: @unchecked Sendable {
         case .codex, .claude:
             throw EngineError.malformedStream("Subscription models do not use HTTP completions.")
         case .custom:
-            body["max_tokens"] = 2048
+            body["max_tokens"] = maxTokens
             if reasoningEffort != .none {
                 body["reasoning_effort"] = reasoningEffort.rawValue
             }
@@ -1221,7 +1232,20 @@ public final class CerebrasEngine: @unchecked Sendable {
             .replacingOccurrences(of: "\u{200C}", with: "")
             .replacingOccurrences(of: "\u{200D}", with: "")
             .replacingOccurrences(of: "\u{FEFF}", with: "")
-        guard StreamingCommandParser.containsToolMarkup(stripped) else { return raw }
+        if !StreamingCommandParser.containsToolMarkup(stripped) {
+            // Cap degenerate plain-text repetition loops (e.g. 300 alternating `click` lines)
+            // so they never poison subsequent turns' conversation history.
+            let nonEmptyLines = stripped
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if nonEmptyLines.count > 16 {
+                let uniqueCount = Set(nonEmptyLines).count
+                if uniqueCount * 2 < nonEmptyLines.count {
+                    return nonEmptyLines.prefix(8).joined(separator: "\n") + "\n# [truncated repetitive lines]"
+                }
+            }
+            return raw
+        }
         // Re-parse any valid commands and store clean plain-text lines (or a neutral placeholder if empty)
         let parser = StreamingCommandParser()
         let updates = parser.feed(stripped) + parser.finish()
