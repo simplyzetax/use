@@ -332,11 +332,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
 
         var union = CGRect.null
+        // macOS menu bar height (~24-30pt, top ~3.2% of display): ignore dirty rects wholly inside
+        // the menu bar so live clock / RAM / CPU status bar widgets never falsely trigger UI settle!
+        let menuBarCutoffY = basisH * 0.034
         for item in rawRects {
             if let dict = item as? NSDictionary,
                let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
                rect.width > 0.5, rect.height > 0.5
             {
+                if rect.maxY <= menuBarCutoffY { continue }
                 union = union.isNull ? rect : union.union(rect)
             }
         }
@@ -873,10 +877,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     private func gridDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
         guard a.count == b.count, !a.isEmpty else { return 1.0 }
+        // Skip row 0 (top 1/16 strip = macOS menu bar) on 16x16 settle grids so live
+        // status bar tickers (clock, CPU/RAM widgets) never cause false settle positives!
+        let startIndex = a.count == 256 ? 16 : 0
+        let count = a.count - startIndex
+        guard count > 0 else { return 0 }
         var total = 0
-        for i in 0..<a.count {
+        for i in startIndex..<a.count {
             total += abs(Int(a[i]) - Int(b[i]))
         }
-        return Double(total) / (Double(a.count) * 255.0)
+        return Double(total) / (Double(count) * 255.0)
     }
 }

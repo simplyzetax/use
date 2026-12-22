@@ -132,6 +132,7 @@ public final class DesktopExecutor: @unchecked Sendable {
     private var lastClickTime: Double = 0
     private var lastClickCount: Int = 0
     private var lastTextTypedTime: Double = 0
+    private var lastModifierChordTime: Double = 0
     private var pendingMidFlightTarget: CGPoint?
 
     public init(cursorSpeed: CursorSpeed = .balanced, textEventDelayMs: Double? = nil) {
@@ -383,10 +384,18 @@ public final class DesktopExecutor: @unchecked Sendable {
 
     // MARK: - Layout-Independent Unicode Typing + Paste-Teleport
 
-    /// Snapshots the user's NSPasteboard, pastes `text` via Cmd+V (~45 ms total regardless of length!),
+    /// Snapshots the user's NSPasteboard, pastes `text` via Cmd+V (~65 ms total regardless of length!),
     /// then restores the exact original clipboard contents intact.
     @MainActor
     private func pasteTeleport(_ text: String, isCancelled: @Sendable () -> Bool) async throws {
+        // Never fire Cmd+V within <30ms of a previous Cmd chord (e.g. Cmd+L) so macOS WindowServer
+        // and browser address bars finish processing modifier-up and focus acquisition first!
+        let sinceChord = ProcessInfo.processInfo.systemUptime - lock.withLock { lastModifierChordTime }
+        if sinceChord < 0.045 {
+            try? await Task.sleep(nanoseconds: UInt64((0.045 - sinceChord) * 1_000_000_000))
+        }
+        if isCancelled() { throw InputExecutionError.interruptedByUser }
+
         let pb = NSPasteboard.general
         let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
             item.types.compactMap { type in
@@ -416,8 +425,8 @@ public final class DesktopExecutor: @unchecked Sendable {
             }
         }
         try await press(keys: ["cmd", "v"], isCancelled: isCancelled)
-        // Brief window so the target app finishes reading NSPasteboard before we restore it.
-        try? await Task.sleep(nanoseconds: 28_000_000)
+        // Brief window so the target app finishes ingesting NSPasteboard before we restore clipboard & before Return fires.
+        try? await Task.sleep(nanoseconds: 45_000_000)
         lock.withLock { lastTextTypedTime = ProcessInfo.processInfo.systemUptime }
     }
 
@@ -557,6 +566,7 @@ public final class DesktopExecutor: @unchecked Sendable {
                         mUp.post(tap: tap)
                     }
                 }
+                lock.withLock { lastModifierChordTime = ProcessInfo.processInfo.systemUptime }
             }
         } else if !modFlags.isEmpty, let firstMod = keys.first, let modCode = KeyCodeMap.keyCode(for: firstMod.lowercased()) {
             guard let down = CGEvent(keyboardEventSource: eventSource.source, virtualKey: modCode, keyDown: true),

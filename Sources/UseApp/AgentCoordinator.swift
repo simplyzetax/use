@@ -661,22 +661,34 @@ public final class AgentCoordinator {
                 let axSample = sample >= cutoff ? sample : 0
                 let inspectPage = pageOnly || inspectingPage != nil
                 let capturedAX = await Task.detached(priority: .userInitiated) {
-                    snapshotter.captureSnapshot(for: targetApp, sample: axSample, raw: inspectPage, includeWindowContext: !inspectPage)
+                    snapshotter.captureSnapshot(for: targetApp, sample: axSample, raw: inspectPage, includeWindowContext: !pageOnly)
                 }.value
                 let capturedFrame = try await frameTask
                 let axSnap: AccessibilitySnapshot
                 let frame: CapturedFrame
-                if pageOnly || (inspectNextFrame && (inspectingPage != nil || capturedAX.root?.webDocument != nil)) {
+                if pageOnly {
                     guard let targetApp, targetApp.isActive,
                           let page = capturedAX.pageOnly(in: capturedFrame.transform.primaryRegion.desktopBounds),
                           let root = page.root, let bounds = root.frame,
                           inspectingPage == nil || inspectingPage == root.id,
                           lockedPage == nil || (lockedPage?.pid == targetApp.processIdentifier && lockedPage?.id == root.id)
                     else { throw EngineError.malformedStream("Cannot verify a single active web page. No window fallback.") }
-                    if pageOnly { lockedPage = (targetApp.processIdentifier, root.id) }
+                    lockedPage = (targetApp.processIdentifier, root.id)
                     axSnap = page
                     frame = try capturedFrame.showingOnly(bounds)
+                } else if inspectNextFrame && (inspectingPage != nil || capturedAX.root?.webDocument != nil),
+                          let targetApp, targetApp.isActive,
+                          let page = capturedAX.pageOnly(in: capturedFrame.transform.primaryRegion.desktopBounds),
+                          let root = page.root, let bounds = root.frame,
+                          inspectingPage == nil || inspectingPage == root.id,
+                          let masked = try? capturedFrame.showingOnly(bounds)
+                {
+                    axSnap = page
+                    frame = masked
                 } else {
+                    // Normal desktop mode: if a multi-tab / split browser has >1 AXWebArea during `inspect`,
+                    // cleanly fall back to full window observation instead of crashing the session!
+                    inspectingPage = nil
                     axSnap = capturedAX
                     frame = capturedFrame
                 }
@@ -2007,7 +2019,20 @@ public final class AgentCoordinator {
             return .continued(mutatedOS: true)
 
         case let .press(keys):
+            let lowerKeys = Set(keys.map { $0.lowercased() })
+            let opensFocusSurface = (lowerKeys.contains("cmd") || lowerKeys.contains("command")) &&
+                !lowerKeys.isDisjoint(with: ["l", "t", "f", "k", "n", "o", "space"])
+            let axRevBefore = opensFocusSurface ? runtime.axObserver.currentRevision() : 0
+            if opensFocusSurface || lowerKeys.contains("tab") {
+                // Clear stale click target so Focus Guard never pulls focus back from a newly opened URL/search bar!
+                lastClickDesktopPoint = nil
+            }
             try await executor.press(keys: keys, isCancelled: cancelCheck)
+            if opensFocusSurface {
+                // Wait for the browser URL bar / command palette to actually appear & gain focus (wakes in ~25-60ms via AXObserver, max 140ms)
+                _ = await runtime.axObserver.waitForEvent(after: axRevBefore, timeoutMs: 140)
+                try? await Task.sleep(for: .milliseconds(35))
+            }
             return .continued(mutatedOS: true)
 
         case let .holdKey(key):
